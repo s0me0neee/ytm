@@ -463,6 +463,108 @@ pub struct TrackLyrics {
     pub kind: LyricsKind,
 }
 
+/// A record as `lyrics.json` keeps it, so a downloaded song's lyrics show with
+/// no network. [`TrackLyrics`] itself isn't serialisable: its lines are
+/// `lrclib`'s type.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct StoredLyrics {
+    pub id: u64,
+    pub track_name: String,
+    pub artist_name: String,
+    pub album_name: String,
+    pub duration: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub synced: Vec<(f64, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plain: Vec<String>,
+    #[serde(default)]
+    pub instrumental: bool,
+}
+
+impl From<&TrackLyrics> for StoredLyrics {
+    fn from(l: &TrackLyrics) -> Self {
+        let (synced, plain, instrumental) = match &l.kind {
+            LyricsKind::Synced(lines) => (
+                lines.iter().map(|x| (x.at, x.text.clone())).collect(),
+                Vec::new(),
+                false,
+            ),
+            LyricsKind::Plain(lines) => (Vec::new(), lines.clone(), false),
+            LyricsKind::Instrumental => (Vec::new(), Vec::new(), true),
+        };
+        Self {
+            id: l.id,
+            track_name: l.track_name.clone(),
+            artist_name: l.artist_name.clone(),
+            album_name: l.album_name.clone(),
+            duration: l.duration,
+            synced,
+            plain,
+            instrumental,
+        }
+    }
+}
+
+impl StoredLyrics {
+    #[must_use]
+    pub fn to_track_lyrics(&self) -> TrackLyrics {
+        let kind = if self.instrumental {
+            LyricsKind::Instrumental
+        } else if self.synced.is_empty() {
+            LyricsKind::Plain(self.plain.clone())
+        } else {
+            LyricsKind::Synced(
+                self.synced
+                    .iter()
+                    .map(|(at, text)| LyricLine {
+                        at: *at,
+                        text: text.clone(),
+                    })
+                    .collect(),
+            )
+        };
+        TrackLyrics {
+            id: self.id,
+            track_name: self.track_name.clone(),
+            artist_name: self.artist_name.clone(),
+            album_name: self.album_name.clone(),
+            duration: self.duration,
+            timing_mismatch: false,
+            relevance: 0,
+            kind,
+        }
+    }
+
+    /// The lyrics as an `.lrc` file, which other players read beside the audio.
+    #[must_use]
+    pub fn to_lrc(&self) -> Option<String> {
+        if self.instrumental || (self.synced.is_empty() && self.plain.is_empty()) {
+            return None;
+        }
+        let mut out = format!(
+            "[ti:{}]\n[ar:{}]\n[al:{}]\n",
+            self.track_name, self.artist_name, self.album_name
+        );
+        if self.synced.is_empty() {
+            for line in &self.plain {
+                out.push_str(line);
+                out.push('\n');
+            }
+        } else {
+            for (at, text) in &self.synced {
+                out.push_str(&format!("[{}]{text}\n", lrc_stamp(*at)));
+            }
+        }
+        Some(out)
+    }
+}
+
+/// `[mm:ss.xx]`'s inside, from seconds.
+fn lrc_stamp(at: f64) -> String {
+    let centis = (at.max(0.0) * 100.0).round() as u64;
+    format!("{:02}:{:02}.{:02}", centis / 6000, centis / 100 % 60, centis % 100)
+}
+
 impl TrackLyrics {
     /// How far this record's length is from `want`, in seconds. `None` when
     /// either side is unknown.

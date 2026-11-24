@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
 use crate::library::{Library, Track};
+use crate::lyrics::{StoredLyrics, TrackLyrics};
 use crate::player::TrackRef;
 use crate::session::{
     history_path, library_path, lyrics_path, queue_path, settings_path, translations_path,
@@ -132,14 +133,27 @@ pub fn load_settings() -> Settings {
 
 // ── lyrics overrides ─────────────────────────────────────────────────────────
 
-/// Manual lyric choices: `video_id` → lrclib record id.
+/// `lyrics.json`: which lrclib record each song uses, and the lyrics of the
+/// downloaded ones.
+///
+/// `choices` are manual picks (`c`). `matched` and `records` are what a
+/// download keeps so its song shows lyrics with no network — keyed by record
+/// id, as `translations.json` is, so an AI translation bought for those words
+/// shows offline too. Only downloads are kept: anything else can be asked for
+/// again, and this file would otherwise grow with every song played.
 ///
 /// Wrapped in a struct rather than serialised as a bare map so later fields
-/// don't break the on-disk format.
+/// don't break the on-disk format — which is how the two later ones arrived.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LyricsOverrides {
     #[serde(default)]
     pub choices: std::collections::HashMap<String, u64>,
+    /// A downloaded song's record: video id → record id.
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub matched: std::collections::HashMap<String, u64>,
+    /// Record id (as a string, since JSON object keys are) → its lyrics.
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub records: std::collections::HashMap<String, StoredLyrics>,
 }
 
 impl LyricsOverrides {
@@ -154,6 +168,39 @@ impl LyricsOverrides {
     /// Reverts a track to automatic matching.
     pub fn clear(&mut self, video_id: &str) {
         self.choices.remove(video_id);
+    }
+
+    /// Keeps `lyrics` as `video_id`'s, for offline. A later `keep` for the same
+    /// song — a different record chosen with `c` — replaces it.
+    pub fn keep(&mut self, video_id: &str, lyrics: StoredLyrics) {
+        if let Some(old) = self.matched.insert(video_id.to_string(), lyrics.id) {
+            self.drop_unreferenced(old);
+        }
+        self.records.insert(lyrics.id.to_string(), lyrics);
+    }
+
+    /// The kept lyrics for `video_id`: its manual choice where that record was
+    /// kept, the one it matched otherwise.
+    #[must_use]
+    pub fn stored(&self, video_id: &str) -> Option<TrackLyrics> {
+        let record = |id: u64| self.records.get(&id.to_string());
+        self.get(video_id)
+            .and_then(record)
+            .or_else(|| record(*self.matched.get(video_id)?))
+            .map(StoredLyrics::to_track_lyrics)
+    }
+
+    /// Forgets a deleted download's lyrics, and the record if no other song uses it.
+    pub fn forget(&mut self, video_id: &str) {
+        if let Some(id) = self.matched.remove(video_id) {
+            self.drop_unreferenced(id);
+        }
+    }
+
+    fn drop_unreferenced(&mut self, id: u64) {
+        if !self.matched.values().any(|&m| m == id) {
+            self.records.remove(&id.to_string());
+        }
     }
 }
 
@@ -766,6 +813,83 @@ mod tests {
             panic!("ready once the playlist arrived");
         };
         assert_eq!(queue.len(), 2);
+    }
+
+    // ── lyrics kept for offline ──────────────────────────────────────────────
+
+    fn lyrics(id: u64) -> TrackLyrics {
+        use crate::lyrics::{LyricLine, LyricsKind};
+        TrackLyrics {
+            id,
+            track_name: "T".into(),
+            artist_name: "A".into(),
+            album_name: "B".into(),
+            duration: Some(200.0),
+            timing_mismatch: false,
+            relevance: 3,
+            kind: LyricsKind::Synced(vec![
+                LyricLine {
+                    at: 1.5,
+                    text: "one".into(),
+                },
+                LyricLine {
+                    at: 61.25,
+                    text: "two".into(),
+                },
+            ]),
+        }
+    }
+
+    #[test]
+    fn stored_lyrics_survive_the_file_and_write_an_lrc() {
+        let stored = StoredLyrics::from(&lyrics(7));
+        let back = stored.to_track_lyrics();
+        assert_eq!(back.id, 7);
+        assert_eq!(back.synced_lines().map(<[_]>::len), Some(2));
+        let mut kept = LyricsOverrides::default();
+        kept.keep("vid", stored.clone());
+        let json = serde_json::to_string(&kept).unwrap();
+        let again: LyricsOverrides = serde_json::from_str(&json).unwrap();
+        assert_eq!(again.stored("vid").map(|l| l.line_count()), Some(2));
+        let lrc = stored.to_lrc().unwrap();
+        assert!(lrc.contains("[00:01.50]one\n"), "{lrc}");
+        assert!(lrc.contains("[01:01.25]two\n"), "{lrc}");
+        let instrumental = StoredLyrics {
+            instrumental: true,
+            synced: Vec::new(),
+            ..stored
+        };
+        assert_eq!(instrumental.to_lrc(), None);
+    }
+
+    #[test]
+    fn a_lyrics_file_from_before_downloads_still_loads() {
+        let old: LyricsOverrides = serde_json::from_str(r#"{"choices":{"vid":5}}"#).unwrap();
+        assert_eq!(old.get("vid"), Some(5));
+        assert!(old.stored("vid").is_none());
+    }
+
+    #[test]
+    fn a_manual_choice_wins_when_its_words_were_kept() {
+        let mut kept = LyricsOverrides::default();
+        kept.keep("vid", StoredLyrics::from(&lyrics(1)));
+        kept.set("vid", 2);
+        // Record 2's words were never kept, so offline the matched one shows.
+        assert_eq!(kept.stored("vid").map(|l| l.id), Some(1));
+        kept.keep("vid", StoredLyrics::from(&lyrics(2)));
+        assert_eq!(kept.stored("vid").map(|l| l.id), Some(2));
+        assert!(!kept.records.contains_key("1"), "the replaced record is dropped");
+    }
+
+    #[test]
+    fn a_record_shared_by_two_songs_outlives_one_of_them() {
+        let mut kept = LyricsOverrides::default();
+        kept.keep("a", StoredLyrics::from(&lyrics(9)));
+        kept.keep("b", StoredLyrics::from(&lyrics(9)));
+        kept.forget("a");
+        assert_eq!(kept.stored("b").map(|l| l.id), Some(9));
+        kept.forget("b");
+        assert!(kept.records.is_empty());
     }
 
     #[test]

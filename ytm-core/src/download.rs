@@ -3,8 +3,9 @@
 //! Each download is the audio YouTube serves, never re-encoded — the Premium
 //! 256 kbps AAC (format 141) where the session can get it, the ~130 kbps Opus
 //! (251) otherwise — tagged and given a square cover by ffmpeg where it is
-//! installed, with its lyrics beside it as an `.lrc` and in the index, so they
-//! show with no network.
+//! installed, with its lyrics beside it as an `.lrc` for other players. The
+//! lyrics also go back to the frontend in [`DownloadMsg::Done`], to keep in
+//! `lyrics.json` so they show with no network.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -18,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
 use crate::library::{Library, Playlist, Track};
-use crate::lyrics::{LyricLine, LyricsKind, LyricsQuery, LyricsService, TrackLyrics};
+use crate::lyrics::{LyricsQuery, LyricsService, StoredLyrics};
 use crate::session::{app_config_dir, browser_json_path, downloads_path, write_private};
 
 /// yt-dlp runs at once. Two keeps a playlist moving without looking like a scraper.
@@ -27,115 +28,15 @@ const PARALLEL: usize = 2;
 /// The synthetic playlist an offline start lists every download in.
 pub const DOWNLOADS_PLAYLIST_ID: &str = "__downloads__";
 
-/// Lyrics kept with a download.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StoredLyrics {
-    pub id: u64,
-    pub track_name: String,
-    pub artist_name: String,
-    pub album_name: String,
-    pub duration: Option<f64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub synced: Vec<(f64, String)>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub plain: Vec<String>,
-    #[serde(default)]
-    pub instrumental: bool,
-}
-
-impl From<&TrackLyrics> for StoredLyrics {
-    fn from(l: &TrackLyrics) -> Self {
-        let (synced, plain, instrumental) = match &l.kind {
-            LyricsKind::Synced(lines) => (
-                lines.iter().map(|x| (x.at, x.text.clone())).collect(),
-                Vec::new(),
-                false,
-            ),
-            LyricsKind::Plain(lines) => (Vec::new(), lines.clone(), false),
-            LyricsKind::Instrumental => (Vec::new(), Vec::new(), true),
-        };
-        Self {
-            id: l.id,
-            track_name: l.track_name.clone(),
-            artist_name: l.artist_name.clone(),
-            album_name: l.album_name.clone(),
-            duration: l.duration,
-            synced,
-            plain,
-            instrumental,
-        }
-    }
-}
-
-impl StoredLyrics {
-    #[must_use]
-    pub fn to_track_lyrics(&self) -> TrackLyrics {
-        let kind = if self.instrumental {
-            LyricsKind::Instrumental
-        } else if self.synced.is_empty() {
-            LyricsKind::Plain(self.plain.clone())
-        } else {
-            LyricsKind::Synced(
-                self.synced
-                    .iter()
-                    .map(|(at, text)| LyricLine {
-                        at: *at,
-                        text: text.clone(),
-                    })
-                    .collect(),
-            )
-        };
-        TrackLyrics {
-            id: self.id,
-            track_name: self.track_name.clone(),
-            artist_name: self.artist_name.clone(),
-            album_name: self.album_name.clone(),
-            duration: self.duration,
-            timing_mismatch: false,
-            relevance: 0,
-            kind,
-        }
-    }
-
-    /// The lyrics as an `.lrc` file, which other players read beside the audio.
-    #[must_use]
-    pub fn to_lrc(&self) -> Option<String> {
-        if self.instrumental || (self.synced.is_empty() && self.plain.is_empty()) {
-            return None;
-        }
-        let mut out = format!(
-            "[ti:{}]\n[ar:{}]\n[al:{}]\n",
-            self.track_name, self.artist_name, self.album_name
-        );
-        if self.synced.is_empty() {
-            for line in &self.plain {
-                out.push_str(line);
-                out.push('\n');
-            }
-        } else {
-            for (at, text) in &self.synced {
-                out.push_str(&format!("[{}]{text}\n", lrc_stamp(*at)));
-            }
-        }
-        Some(out)
-    }
-}
-
-/// `[mm:ss.xx]`'s inside, from seconds.
-fn lrc_stamp(at: f64) -> String {
-    let centis = (at.max(0.0) * 100.0).round() as u64;
-    format!("{:02}:{:02}.{:02}", centis / 6000, centis / 100 % 60, centis % 100)
-}
-
-/// One downloaded song.
+/// One downloaded song. Its lyrics live in `lyrics.json` with every other
+/// lyrics record, keyed the same way as `translations.json` — see
+/// [`crate::persistence::LyricsOverrides::keep`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Download {
     pub track: Track,
     pub path: PathBuf,
     /// What yt-dlp chose — `141 mp4a.40.2 256k` — so the quality is on record.
     pub format: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lyrics: Option<StoredLyrics>,
     /// Asked for by itself, so no playlist leaving it makes it an orphan.
     #[serde(default)]
     pub manual: bool,
@@ -486,7 +387,13 @@ fn yt_dlp(
 /// A download's progress, or its end.
 pub enum DownloadMsg {
     Progress { video_id: String, percent: f32 },
-    Done { video_id: String, download: Box<Download>, reason: Reason },
+    /// `lyrics` is for the frontend to [`keep`](crate::persistence::LyricsOverrides::keep).
+    Done {
+        video_id: String,
+        download: Box<Download>,
+        lyrics: Option<StoredLyrics>,
+        reason: Reason,
+    },
     Failed { video_id: String, title: String, error: String },
 }
 
@@ -555,13 +462,13 @@ impl Downloader {
                 track,
                 path: fetched.path,
                 format: fetched.format,
-                lyrics,
                 manual: false,
                 playlists: BTreeSet::new(),
             };
             let _ = this.tx.send(DownloadMsg::Done {
                 video_id,
                 download: Box::new(download),
+                lyrics,
                 reason,
             });
         });
@@ -688,7 +595,6 @@ mod tests {
             track: t.clone(),
             path,
             format: "251 opus 136k".to_string(),
-            lyrics: None,
             manual: false,
             playlists: BTreeSet::new(),
         }
@@ -719,35 +625,6 @@ mod tests {
         assert_eq!(lines[1], ".youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc");
         // Only the first `=` splits: a value may contain one.
         assert_eq!(lines[2], ".youtube.com\tTRUE\t/\tTRUE\t0\tHSID\td=e");
-    }
-
-    #[test]
-    fn stored_lyrics_round_trip_and_write_an_lrc() {
-        let original = TrackLyrics {
-            id: 7,
-            track_name: "T".into(),
-            artist_name: "A".into(),
-            album_name: "B".into(),
-            duration: Some(200.0),
-            timing_mismatch: false,
-            relevance: 3,
-            kind: LyricsKind::Synced(vec![
-                LyricLine { at: 1.5, text: "one".into() },
-                LyricLine { at: 61.25, text: "two".into() },
-            ]),
-        };
-        let stored = StoredLyrics::from(&original);
-        let back = stored.to_track_lyrics();
-        assert_eq!(back.id, 7);
-        assert_eq!(back.synced_lines().map(<[LyricLine]>::len), Some(2));
-        let json = serde_json::to_string(&stored).unwrap();
-        let again: StoredLyrics = serde_json::from_str(&json).unwrap();
-        assert_eq!(again.synced, stored.synced);
-        let lrc = stored.to_lrc().unwrap();
-        assert!(lrc.contains("[00:01.50]one\n"), "{lrc}");
-        assert!(lrc.contains("[01:01.25]two\n"), "{lrc}");
-        let instrumental = StoredLyrics { instrumental: true, synced: Vec::new(), ..stored };
-        assert_eq!(instrumental.to_lrc(), None);
     }
 
     #[test]
