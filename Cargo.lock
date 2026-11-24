@@ -8204,11 +8204,13 @@ dependencies = [
  "rust-translate",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
  "toml 1.1.4+spec-1.1.0",
  "toml_edit 0.25.13+spec-1.1.0",
+ "which",
  "windows 0.62.2",
  "ytmusicapi",
 ]

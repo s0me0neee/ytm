@@ -339,6 +339,9 @@ fn yt_dlp(
     }
     if let Some(jar) = &jar {
         cmd.arg("--cookies").arg(jar.path());
+        // Signed in is the only case that needs a PO token, so the provider is
+        // only pointed at here. Nothing installed, nothing added — see `premium`.
+        cmd.args(crate::premium::yt_dlp_args());
     }
     cmd.arg(format!("https://music.youtube.com/watch?v={video_id}"));
 

@@ -71,6 +71,7 @@ pub mod media;
 pub mod persistence;
 pub mod playback;
 pub mod player;
+pub mod premium;
 pub mod radio;
 pub mod search;
 pub mod session;
