@@ -624,8 +624,8 @@ tools/           not a member and not shipped — see `macos-check` above
   at the release's commit and built with the user's own runtime (`npm ci` + `tsc`, or `deno
   install`). Each yt-dlp run is then pointed at them (`yt_dlp_args`: `--plugin-dirs`,
   `server_home`), so the user's own yt-dlp setup is never touched. `npm ci` runs third-party
-  install scripts, which is why `install` only ever runs on a deliberate second press (`S` in
-  the TUI). `Status::check` names what's missing: yt-dlp older than `MIN_YT_DLP` (2026.11.23,
+  install scripts, which is why `install` only ever runs on a deliberate act — a second `S`
+  in the TUI, the sidebar's **Set up** button in the GUI. `Status::check` names what's missing: yt-dlp older than `MIN_YT_DLP` (2026.11.23,
   the first whose challenge solver handles YouTube's November 2026 player — before it, signed
   in finds no audio at all), no deno or node, or the provider not installed. Measured working:
   format 141, AAC at 256 kbps, square cover and tags, about 7s a song.
@@ -1185,6 +1185,29 @@ the bar. Inside the layer a utility always wins, which is what markup expects. K
 classes in it. The design tokens are in `@theme`: colours, and a type scale (`text-label`
 11px, `text-meta` 12, `text-body` 13, `text-heading` 15, `text-title` 24, `text-display` 30,
 `text-lyric`/`text-lyric-sub`) that every size in the app is one of — no `text-[13px]`.
+
+`downloads.rs` is the TUI's `app/downloads.rs` over again, as commands: the same
+`ytm_core::download` rules, so a song downloaded in one frontend is downloaded in the other
+(one `downloads.json`, one `lyrics.json`). `DownloadState` sits in `AppState` — the index,
+progress, orphans and the `offline` flag, each a leaf lock never held while taking the library
+or the player. `spawn_listener` drains the downloader for the life of the app and emits
+`downloads-changed` with the whole `DownloadsView` (the page holds it as sets in
+`StateContext`, so a row's marker is one `has`), plus one `downloads-finished` toast per run
+of downloads rather than one per song. `sync_playlist` runs from the song-batch loop, so a
+synced playlist syncs every time it is fetched. The page's side: "Download" / "Remove
+Download" on a song's menu, "Download", "Keep Synced" and "Remove Downloads" on a playlist's,
+"Download" on an album's; `TrackRow` takes a plain `download` prop (`"done"`, a percent, or
+`null`) so its memo holds; `w` downloads the playing song; and the sidebar's Downloads section
+holds the play-from-disk switch, Premium audio's status with its **Set up** button (the GUI's
+consent for `premium::install`, as `S`-twice is the TUI's), and the orphans' removal.
+**Offline** is `library::start_offline`: a failed `get_playlists` with something downloaded
+loads `offline_library`, keeps the client so network commands fail with "Offline — this needs
+a connection" from `actions::client`/`search::client`/`radio::start` rather than with a
+transport error, and the sidebar says so. `persist::save` writes neither `queue.json` nor
+`library.json` offline, for the reason the TUI doesn't; online it writes the library snapshot.
+`get_lyrics` answers from `lyrics.json` offline and keeps a downloaded song's record online,
+as does `choose_lyrics`. `setup` is out of `run` now, since the command list alone took `run`
+past clippy's hundred lines.
 
 `init_logging` opens `app.log` in the config directory, truncating, at the level and in the
 format `tui/src/main.rs` uses. Without it every `log::` line in `ytm-core` is discarded, and a

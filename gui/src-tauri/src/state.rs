@@ -78,6 +78,8 @@ pub struct AppState {
     /// first disables the button. Two concurrent bootstraps would each spawn
     /// their own library fetch and race to overwrite `library`/`client`.
     pub bootstrapping: Arc<AtomicBool>,
+    /// Downloads, their progress, and whether this session is offline.
+    pub downloads: Arc<crate::downloads::DownloadState>,
 }
 
 // Network-bound command bodies: a sync command blocks the main thread, and with it all input.

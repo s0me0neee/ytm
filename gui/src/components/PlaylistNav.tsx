@@ -1,9 +1,74 @@
-import { memo } from "react";
-import { Home, RotateCw } from "lucide-react";
+import { memo, useCallback, useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { ArrowDownToLine, Home, RotateCw, WifiOff } from "lucide-react";
+import { call } from "../api";
 import { useActions, useAppState } from "../context";
-import { SEARCH_PLAYLIST_ID } from "../types";
+import { SEARCH_PLAYLIST_ID, type PremiumView } from "../types";
 import { useMenu } from "./Menu";
 import { Thumbnail } from "./Thumbnail";
+
+/** Where downloads play from, Premium audio, and tidying up after synced playlists. */
+function DownloadsSection() {
+  const { downloads } = useAppState();
+  const [premium, setPremium] = useState<PremiumView | null>(null);
+  const [installing, setInstalling] = useState(false);
+  const check = useCallback(() => void invoke<PremiumView>("premium_status").then(setPremium).catch(() => {}), []);
+  useEffect(check, [check]);
+
+  const install = async () => {
+    setInstalling(true);
+    // `call` toasts a failure; each step arrives as a `premium-step` toast meanwhile.
+    await call("premium_install", {}, "Premium audio is set up — downloads get 256 kbps AAC");
+    setInstalling(false);
+    check();
+  };
+
+  return (
+    <div className="mt-4 border-t border-white/5 px-3 pt-3 text-meta">
+      <p className="pb-2 text-label font-semibold tracking-wider text-ink-faint uppercase">Downloads</p>
+      <label className="flex cursor-pointer items-center justify-between gap-2 py-1 text-ink-dim">
+        <span>Play from disk</span>
+        <input
+          type="checkbox"
+          checked={downloads.offline || downloads.playDownloads}
+          disabled={downloads.offline}
+          onChange={(e) => void call("set_play_downloads", { on: e.target.checked })}
+          className="accent-[var(--color-accent)]"
+        />
+      </label>
+      <div className="flex items-center justify-between gap-2 py-1 text-ink-dim">
+        <span>Premium audio</span>
+        {premium === null ? (
+          <span className="text-ink-ghost">…</span>
+        ) : premium.ready ? (
+          <span className="text-accent">256 kbps</span>
+        ) : premium.canInstall ? (
+          <button
+            onClick={() => void install()}
+            disabled={installing || downloads.offline}
+            title="Fetches bgutil's token provider (2.0.2) and installs it with npm or deno"
+            className="rounded-md px-1.5 py-0.5 text-accent hover:bg-surface-2 disabled:opacity-50"
+          >
+            {installing ? "Setting up…" : "Set up"}
+          </button>
+        ) : (
+          <span className="truncate text-ink-ghost" title={premium.missing.join("\n")}>
+            Unavailable
+          </span>
+        )}
+      </div>
+      {downloads.orphans > 0 && (
+        <button
+          onClick={() => void call("delete_orphans", {}, "Removed downloads no playlist holds any more")}
+          className="mt-1 w-full rounded-md px-1.5 py-1 text-left text-accent hover:bg-surface-2"
+          title="Downloads kept only for synced playlists that have since dropped them"
+        >
+          Remove {downloads.orphans} no longer in a synced playlist
+        </button>
+      )}
+    </div>
+  );
+}
 
 /** Home and the user's playlists. `loaded` tells "still fetching" from "you have none". */
 export const PlaylistNav = memo(function PlaylistNav({
@@ -13,7 +78,7 @@ export const PlaylistNav = memo(function PlaylistNav({
   loaded: boolean;
   onRetry: (i: number) => void;
 }) {
-  const { playlists, route } = useAppState();
+  const { playlists, route, downloads } = useAppState();
   const { navigate, menus } = useActions();
   const menu = useMenu();
   const selected = route.kind === "playlist" ? route.index : null;
@@ -22,6 +87,12 @@ export const PlaylistNav = memo(function PlaylistNav({
 
   return (
     <nav aria-label="Library" className="thin-scrollbar m-3 w-60 flex-shrink-0 overflow-y-auto rounded-2xl p-2 select-none glass">
+      {downloads.offline && (
+        <p className="mb-2 flex items-center gap-2 rounded-lg bg-surface-2 px-3 py-2 text-meta text-ink-dim" role="status">
+          <WifiOff size={14} className="flex-shrink-0 text-accent" />
+          Offline — playing downloads only
+        </p>
+      )}
       <button
         onClick={() => navigate({ kind: "home" })}
         aria-current={home ? "page" : undefined}
@@ -56,6 +127,9 @@ export const PlaylistNav = memo(function PlaylistNav({
             >
               <Thumbnail srcs={[p.thumbnail]} className="h-7 w-7 flex-shrink-0 rounded-md" />
               <span className="min-w-0 flex-1 truncate">{p.title}</span>
+              {downloads.synced.has(p.playlist_id) && (
+                <ArrowDownToLine size={12} className="flex-shrink-0 text-ink-ghost" aria-label="Kept synced" />
+              )}
               {p.count !== null && !p.failed && (
                 <span className="font-mono text-label text-ink-ghost tabular-nums">{p.count}</span>
               )}
@@ -73,6 +147,7 @@ export const PlaylistNav = memo(function PlaylistNav({
           </li>
         ))}
       </ul>
+      <DownloadsSection />
     </nav>
   );
 });

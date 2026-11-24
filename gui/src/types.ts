@@ -114,6 +114,26 @@ export interface LyricsChoice {
   timingMismatch: boolean;
 }
 
+/** `downloads_state` and the `downloads-changed` event. */
+export interface DownloadsView {
+  downloaded: string[];
+  /** Video id → percent, for those in flight. */
+  progress: Record<string, number>;
+  /** Playlist ids kept synced. */
+  synced: string[];
+  /** Downloads synced playlists have since dropped. */
+  orphans: number;
+  playDownloads: boolean;
+  offline: boolean;
+}
+
+export interface PremiumView {
+  ready: boolean;
+  /** Installing the provider is all that's missing. */
+  canInstall: boolean;
+  missing: string[];
+}
+
 export interface ConfigView {
   lyricsOffset: number;
   translateTo: string;

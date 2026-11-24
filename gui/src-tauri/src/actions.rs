@@ -32,6 +32,9 @@ pub enum Target {
 }
 
 fn client(state: &AppState) -> Result<Arc<YTMusicClient>, String> {
+    if state.downloads.is_offline() {
+        return Err("Offline — this needs a connection".to_string());
+    }
     state
         .client
         .lock()

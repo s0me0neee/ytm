@@ -5,6 +5,7 @@ import { AnimatePresence } from "motion/react";
 import * as Tooltip from "@radix-ui/react-tooltip";
 import { Toaster, toast } from "sonner";
 import {
+  ArrowDownToLine,
   ChevronLeft,
   ChevronRight,
   Disc3,
@@ -19,8 +20,11 @@ import {
   Play,
   Plus,
   Radio,
+  RefreshCw,
+  RefreshCwOff,
   RotateCw,
   Shuffle,
+  Trash2,
 } from "lucide-react";
 import { call, send } from "./api";
 import { AddToPlaylistDialog, type AddRequest } from "./components/AddToPlaylistDialog";
@@ -32,11 +36,21 @@ import { QueuePanel } from "./components/QueuePanel";
 import { SearchBox } from "./components/SearchBox";
 import { SignIn } from "./components/SignIn";
 import { Tip } from "./components/Tip";
-import { ActionsContext, StateContext, type AppActions, type AppState, type Menus, type TrackMenuExtras } from "./context";
+import {
+  ActionsContext,
+  NO_DOWNLOADS,
+  StateContext,
+  type AppActions,
+  type AppState,
+  type Downloads,
+  type Menus,
+  type TrackMenuExtras,
+} from "./context";
 import { errorText } from "./format";
 import { rememberSearch } from "./recent";
 import type {
   ConfigView,
+  DownloadsView,
   HistoryView,
   LyricsChoice,
   LyricsView,
@@ -65,6 +79,18 @@ const TOAST_OFFSET = "calc(var(--player-bar-h) + 0.25rem)";
 const TOAST_OPTIONS = { unstyled: true, classNames: { toast: "toast", error: "toast-error" } };
 // macOS overlays the traffic lights on the header; they end at x 72 and are centred on y 27.
 const IS_MAC = navigator.userAgent.includes("Mac OS X");
+
+/** The backend's view as sets, so a row's lookup is one `has`. */
+function downloadsOf(v: DownloadsView): Downloads {
+  return {
+    downloaded: new Set(v.downloaded),
+    progress: new Map(Object.entries(v.progress)),
+    synced: new Set(v.synced),
+    orphans: v.orphans,
+    playDownloads: v.playDownloads,
+    offline: v.offline,
+  };
+}
 
 function sameRoute(a: Route, b: Route): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
@@ -126,6 +152,7 @@ function App() {
   const [upNext, setUpNext] = useState<Track | null>(null);
   const [showKeymap, setShowKeymap] = useState(false);
   const [liked, setLiked] = useState<Set<string>>(() => new Set());
+  const [downloads, setDownloads] = useState<Downloads>(NO_DOWNLOADS);
   const [addRequest, setAddRequest] = useState<AddRequest | null>(null);
   // Here rather than in Now Playing, so hiding lyrics outlasts closing the view.
   const [showLyrics, setShowLyrics] = useState(true);
@@ -139,8 +166,8 @@ function App() {
   }, [routeQuery]);
 
   // Read by stable callbacks, so the menus and keys see current state without re-binding per tick.
-  const latest = useRef({ playback, currentTrack, playlists, liked, route });
-  latest.current = { playback, currentTrack, playlists, liked, route };
+  const latest = useRef({ playback, currentTrack, playlists, liked, route, downloads });
+  latest.current = { playback, currentTrack, playlists, liked, route, downloads };
 
   const navigate = useCallback((next: Route) => {
     setView("library");
@@ -188,8 +215,15 @@ function App() {
     void invoke<PlaybackStateView | null>("playback_state").then(setPlayback);
     void invoke<ConfigView>("get_config").then(setConfig);
     void invoke<HistoryView>("get_history").then(setHistory);
+    void invoke<DownloadsView>("downloads_state").then((v) => setDownloads(downloadsOf(v)));
 
     const unlisten = [
+      listen<DownloadsView>("downloads-changed", (e) => setDownloads(downloadsOf(e.payload))),
+      // One toast per run of downloads, not one per song of a playlist.
+      listen<[string, boolean]>("downloads-finished", (e) =>
+        e.payload[1] ? toast.error(e.payload[0]) : toast(e.payload[0]),
+      ),
+      listen<string>("premium-step", (e) => toast(`Premium audio: ${e.payload}`)),
       listen("library-loaded", () => {
         setLibraryLoaded(true);
         setBootstrapError(null);
@@ -434,6 +468,8 @@ function App() {
       const vid = t.video_id;
       const title = t.title ?? "the song";
       const isLiked = Boolean(vid && latest.current.liked.has(vid));
+      const isDownloaded = Boolean(vid && latest.current.downloads.downloaded.has(vid));
+      const downloading = Boolean(vid && latest.current.downloads.progress.has(vid));
       const albumId = t.album?.id ?? null;
       const artists = t.artists.filter((a) => a.id);
       const entry = extras.queueEntry;
@@ -476,6 +512,18 @@ function App() {
           disabled: !vid,
           onSelect: () => toggleLike(t),
         },
+        isDownloaded
+          ? {
+              label: "Remove Download",
+              icon: <Trash2 size={14} />,
+              onSelect: () => void call("delete_download", { videoId: vid }, "Download removed"),
+            }
+          : {
+              label: "Download",
+              icon: <ArrowDownToLine size={14} />,
+              disabled: !vid || downloading,
+              onSelect: () => void call("download_target", { target }, `Downloading ${title}`),
+            },
         SEPARATOR,
         {
           label: "Go to Album",
@@ -505,6 +553,7 @@ function App() {
       if (!p) return [];
       const count = p.count ?? 0;
       const ready = p.loaded && count > 0;
+      const synced = latest.current.downloads.synced.has(p.playlist_id);
       return [
         {
           label: "Play",
@@ -532,6 +581,31 @@ function App() {
           icon: <ListEnd size={14} />,
           disabled: !ready,
           onSelect: () => void call("queue_playlist", { index, next: false }, `Added ${p.title} to the queue`),
+        },
+        SEPARATOR,
+        {
+          label: "Download",
+          icon: <ArrowDownToLine size={14} />,
+          disabled: !ready,
+          onSelect: () => void call("download_playlist", { index }, `Downloading ${p.title}`),
+        },
+        synced
+          ? {
+              label: "Stop Keeping Synced",
+              icon: <RefreshCwOff size={14} />,
+              onSelect: () => void call("set_playlist_synced", { index, on: false }, `${p.title} is no longer kept synced`),
+            }
+          : {
+              label: "Keep Synced",
+              icon: <RefreshCw size={14} />,
+              disabled: !ready,
+              onSelect: () => void call("set_playlist_synced", { index, on: true }, `Keeping ${p.title} synced`),
+            },
+        {
+          label: "Remove Downloads",
+          icon: <Trash2 size={14} />,
+          danger: true,
+          onSelect: () => void call("delete_playlist_downloads", { index }, `Removed ${p.title}'s downloads`),
         },
         SEPARATOR,
         {
@@ -570,6 +644,11 @@ function App() {
         icon: <ListEnd size={14} />,
         onSelect: () => void withAlbum(id, (tracks) => void call("queue_tracks", { tracks, next: false }, "Album added to the queue")),
       },
+      {
+        label: "Download",
+        icon: <ArrowDownToLine size={14} />,
+        onSelect: () => void withAlbum(id, (tracks) => void call("download_tracks", { tracks }, "Downloading the album")),
+      },
       SEPARATOR,
       { label: "Go to Album", icon: <Disc3 size={14} />, onSelect: () => navigate({ kind: "album", id }) },
       SEPARATOR,
@@ -589,8 +668,8 @@ function App() {
   const paused = playback?.paused ?? true;
   const actions = useMemo<AppActions>(() => ({ navigate, toggleLike, menus, prefetch }), [navigate, toggleLike, menus, prefetch]);
   const appState = useMemo<AppState>(
-    () => ({ playlists, liked, currentTrackId, paused, route }),
-    [playlists, liked, currentTrackId, paused, route],
+    () => ({ playlists, liked, currentTrackId, paused, route, downloads }),
+    [playlists, liked, currentTrackId, paused, route, downloads],
   );
 
   // Stable, so the dialogs' memo holds through the 250ms playback tick.
@@ -616,6 +695,9 @@ function App() {
       if (at) void call("radio_target", { target: { kind: "library", playlist: at[0], song: at[1] } });
     },
     P: () => currentTrack?.video_id && setAddRequest({ track: currentTrack, create: false }),
+    w: () =>
+      currentTrack?.video_id &&
+      void call("download_target", { target: { kind: "track", track: currentTrack } }, `Downloading ${currentTrack.title ?? "the song"}`),
     "?": () => setShowKeymap(true),
     y: () => (nowPlaying ? setView("library") : openNowPlaying()),
     Escape: () => {

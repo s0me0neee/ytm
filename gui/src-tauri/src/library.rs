@@ -176,6 +176,29 @@ pub fn refetch_playlist(state: State<'_, AppState>, index: usize) -> Result<(), 
 /// run this via `spawn_blocking`, never inline on an async-command's own
 /// worker thread, since `block_on` here would otherwise nest inside the
 /// runtime it's blocking on.
+/// Starts on the saved library cut down to what is downloaded, when there is
+/// something downloaded; `false` when there isn't, and the error should stand.
+fn start_offline(app: &AppHandle, state: &AppState, yt: ytm_core::YTMusicClient, error: &str) -> Result<bool, String> {
+    let downloads = ytm_core::download::Downloads::load();
+    if downloads.items.is_empty() {
+        return Ok(false);
+    }
+    log::warn!("get_playlists failed ({error}) — starting offline");
+    state.downloads.offline.store(true, Ordering::SeqCst);
+    state.player.lock().map_err(|e| e.to_string())?.set_offline(true);
+    // Kept so the commands that need one fail on the network, not on "not signed in".
+    *state.client.lock().map_err(|e| e.to_string())? = Some(Arc::new(yt));
+    *state.library.lock().map_err(|e| e.to_string())? = ytm_core::download::offline_library(
+        ytm_core::persistence::load_library().unwrap_or_default(),
+        &downloads,
+    );
+    // Everything is already loaded, so the queue can be resolved at once.
+    crate::persist::try_restore_queue(app, state);
+    let _ = app.emit("library-loaded", ());
+    crate::downloads::changed(app, state);
+    Ok(true)
+}
+
 pub fn bootstrap(app: &AppHandle, state: &AppState) -> Result<(), String> {
     if state.bootstrapping.swap(true, Ordering::SeqCst) {
         return Err("sign-in already in progress".to_string());
@@ -184,9 +207,15 @@ pub fn bootstrap(app: &AppHandle, state: &AppState) -> Result<(), String> {
 
     let mut yt = state.session.build_client().map_err(|e| e.to_string())?;
     let rt_handle = tauri::async_runtime::handle().inner().clone();
-    let mut playlists = rt_handle
-        .block_on(library::get_playlists(&yt))
-        .map_err(|e| e.to_string())?;
+    let mut playlists = match rt_handle.block_on(library::get_playlists(&yt)) {
+        Ok(p) => p,
+        // No network, most likely. With something downloaded there is still
+        // music to play, so start offline rather than not at all — as the TUI does.
+        Err(e) => {
+            let e = e.to_string();
+            return if start_offline(app, state, yt, &e)? { Ok(()) } else { Err(e) };
+        }
+    };
 
     // An empty library on the very first fetch usually means the session has
     // quietly expired: get_library_playlists answers that with an empty list
@@ -246,6 +275,8 @@ pub fn bootstrap(app: &AppHandle, state: &AppState) -> Result<(), String> {
             // The only thing that can advance a saved queue towards resolving:
             // its entries name playlists, and this is where a playlist arrives.
             crate::persist::try_restore_queue(&app_handle, &batch_state);
+            // And a synced playlist syncs every time it is fetched.
+            crate::downloads::sync_playlist(&app_handle, &batch_state, idx);
             let _ = app_handle.emit("library-song-batch", idx);
         }
     });

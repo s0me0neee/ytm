@@ -13,6 +13,7 @@ const GUI_KEYMAP: [string, string][] = [
   ["L", "Like / unlike the playing song"],
   ["R", "Radio from the playing song"],
   ["P", "Add the playing song to a playlist"],
+  ["w", "Download the playing song"],
   ["", ""],
   ["s", "Search YouTube Music"],
   ["/", "Filter this playlist"],

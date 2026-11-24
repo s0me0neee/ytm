@@ -9,6 +9,9 @@ use crate::state::AppState;
 
 /// Replaces the queue with `(playlist, song)` and starts a station from it.
 pub fn start(app: &AppHandle, state: &AppState, playlist: usize, song: usize) -> Result<(), String> {
+    if state.downloads.is_offline() {
+        return Err("Offline — radio needs a connection".to_string());
+    }
     let title = {
         let library = state.library.lock().map_err(|e| e.to_string())?;
         let track = library.track(playlist, song).ok_or("no such track")?;

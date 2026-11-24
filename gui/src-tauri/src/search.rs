@@ -8,6 +8,9 @@ use ytm_core::{Track, YTMusicClient};
 use crate::state::AppState;
 
 fn client(state: &AppState) -> Result<std::sync::Arc<YTMusicClient>, String> {
+    if state.downloads.is_offline() {
+        return Err("Offline — search needs a connection".to_string());
+    }
     state
         .client
         .lock()
