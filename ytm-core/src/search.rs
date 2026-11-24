@@ -613,11 +613,16 @@ pub struct EditRequest {
     pub where_to: String,
 }
 
-/// A finished search, or a finished edit.
+/// A finished search, a finished edit, or suggestions for a partly typed query.
 pub enum SearchMsg {
     Results {
         query: String,
         result: std::result::Result<SearchPage, String>,
+    },
+    /// What [`suggestions`] answered for `input`, trimmed as it was asked.
+    Suggested {
+        input: String,
+        result: std::result::Result<Suggestions, String>,
     },
     /// An edit that has landed or failed; `Ok(Some(id))` is a created playlist's id.
     Edited {
@@ -638,6 +643,18 @@ pub fn spawn_search(
     handle.spawn(async move {
         let result = search_page(&yt, &query).await.map_err(|e| e.to_string());
         let _ = tx.send(SearchMsg::Results { query, result });
+    });
+}
+
+pub fn spawn_suggestions(
+    handle: &tokio::runtime::Handle,
+    yt: Arc<YTMusicClient>,
+    input: String,
+    tx: Sender<SearchMsg>,
+) {
+    handle.spawn(async move {
+        let result = suggestions(&yt, &input).await.map_err(|e| e.to_string());
+        let _ = tx.send(SearchMsg::Suggested { input, result });
     });
 }
 

@@ -21,7 +21,7 @@ use ytm_core::library::{LibraryFetcher, SongBatch, moved_indices};
 use ytm_core::lyrics::{self, LyricsMsg, LyricsQuery, LyricsService, TrackLyrics};
 use ytm_core::persistence::{self, LyricsOverrides, QueueState, RestoreOutcome};
 use ytm_core::radio::{self, RadioMsg, Station};
-use ytm_core::search::{self, Edit, EditRequest, ResultKind, SearchMsg, SearchPage};
+use ytm_core::search::{self, Edit, EditRequest, ResultKind, SearchMsg, SearchPage, Suggestions};
 use ytm_core::{
     AppendOutcome, AudioState, Cover, CoverMsg, Library, MediaCmd, MediaControls, NowPlaying,
     PlayState, Player, Playlist, RemoveOutcome, Track, TrackInfo, TranslateMsg,
@@ -837,6 +837,8 @@ enum Item {
     },
     /// An album or artist, which `↵` opens.
     Card(Card),
+    /// A completed query from the suggestions, which `↵` searches for.
+    Query(String),
 }
 
 impl Item {
@@ -863,7 +865,7 @@ impl Item {
         match self {
             Self::Track { track, .. } => Some((track.video_id.clone()?, track.thumbnail.clone()?)),
             Self::Card(card) => Some((card.id.clone(), card.thumbnail.clone()?)),
-            Self::Heading(_) => None,
+            Self::Heading(_) | Self::Query(_) => None,
         }
     }
 }
@@ -981,7 +983,25 @@ struct SearchState {
     found: usize,
     loading: bool,
     error: Option<String>,
+    /// What YouTube Music suggests for the query being typed: the input they
+    /// answer, as rows. Nothing is highlighted until `↓` moves into them, so
+    /// `↵` searches what was typed unless one was chosen.
+    suggested: Option<(String, Items)>,
+    /// Answers by trimmed input, so backspacing asks for nothing twice.
+    suggestion_cache: std::collections::HashMap<String, Suggestions>,
+    /// The last input asked about, so a pause asks once.
+    suggestion_asked: String,
+    /// When the query last changed, for the pause before asking.
+    edited: Option<Instant>,
+    /// `Esc` closed the list; the next keystroke opens it again.
+    suggestions_hidden: bool,
 }
+
+/// How long typing pauses before suggestions are asked for, as the GUI waits.
+const SUGGEST_AFTER: Duration = Duration::from_millis(150);
+
+/// Inputs whose suggestions are kept, oldest dropped first.
+const MAX_SUGGESTION_CACHE: usize = 64;
 
 impl SearchState {
     fn new() -> Self {
@@ -993,8 +1013,79 @@ impl SearchState {
             found: 0,
             loading: false,
             error: None,
+            suggested: None,
+            suggestion_cache: std::collections::HashMap::new(),
+            suggestion_asked: String::new(),
+            edited: None,
+            suggestions_hidden: false,
         }
     }
+
+    /// The suggestions to draw: for exactly what is in the field now, while
+    /// it is being typed, and not closed with `Esc`.
+    fn suggestions(&self) -> Option<&Items> {
+        let (input, items) = self.suggested.as_ref()?;
+        (self.typing
+            && !self.suggestions_hidden
+            && *input == self.query.trim()
+            && !items.items.is_empty())
+        .then_some(items)
+    }
+
+    fn suggestions_mut(&mut self) -> Option<&mut Items> {
+        self.suggestions()?;
+        self.suggested.as_mut().map(|(_, items)| items)
+    }
+
+    /// The query field changed: show what is already known for it at once.
+    fn edit(&mut self) {
+        self.edited = Some(Instant::now());
+        self.suggestions_hidden = false;
+        let input = self.query.trim().to_string();
+        self.suggested = self
+            .suggestion_cache
+            .get(&input)
+            .map(|s| (input, suggestion_items(s)));
+    }
+
+    /// Files an answer, and shows it if it is for what the field holds now.
+    fn suggestions_arrived(&mut self, input: String, found: Suggestions) {
+        if self.suggestion_cache.len() >= MAX_SUGGESTION_CACHE {
+            self.suggestion_cache.clear();
+        }
+        if input == self.query.trim() {
+            self.suggested = Some((input.clone(), suggestion_items(&found)));
+        }
+        self.suggestion_cache.insert(input, found);
+    }
+}
+
+/// Suggestions as rows — completions, then artists and albums, then songs,
+/// the order YouTube Music's own dropdown uses — with nothing highlighted.
+fn suggestion_items(s: &Suggestions) -> Items {
+    let mut out = Vec::new();
+    push_section(
+        &mut out,
+        "Searches",
+        s.queries.iter().cloned().map(Item::Query),
+    );
+    push_section(
+        &mut out,
+        "Artists and albums",
+        s.cards.iter().cloned().map(Item::Card),
+    );
+    push_section(
+        &mut out,
+        "Songs",
+        s.songs.iter().map(|r| Item::Track {
+            track: r.to_track(),
+            kind: Some(r.kind),
+            owned: None,
+        }),
+    );
+    let mut items = Items::new(out);
+    items.state.select(None);
+    items
 }
 
 /// Library tracks a search lists, ahead of what YouTube found — enough to say
@@ -1125,7 +1216,7 @@ fn item_details(item: &Item) -> Vec<Line<'static>> {
         }
     };
     let (marker, style, duration) = match item {
-        Item::Heading(_) => return Vec::new(),
+        Item::Heading(_) | Item::Query(_) => return Vec::new(),
         Item::Track { track, kind, owned } => {
             field(
                 track.title.as_deref().unwrap_or("Unknown"),
@@ -1346,6 +1437,12 @@ fn render_item_list(
                     Cell::from(""),
                 ])
             }
+            // The query's own colour and slash, as the header spells one.
+            Item::Query(query) => Row::new(vec![
+                Cell::from(Line::styled("/ search", theme::WARN)),
+                Cell::from(Line::styled(truncate_line(query, text_w), theme::PRIMARY)),
+                Cell::from(""),
+            ]),
         })
         .collect();
 
@@ -1759,9 +1856,13 @@ impl App {
             self.notify(format!("Playing: {}", title.unwrap_or_default()));
             return;
         }
-        let Some((tracks, start)) = items.section_tracks() else {
-            return;
-        };
+        if let Some((tracks, start)) = items.section_tracks() {
+            self.play_section(tracks, start);
+        }
+    }
+
+    /// Plays `tracks[start]` with the rest of the run queued around it.
+    fn play_section(&mut self, tracks: Vec<Track>, start: usize) {
         let title = tracks
             .get(start)
             .and_then(|t| t.title.clone())
@@ -2149,26 +2250,115 @@ impl App {
 
     /// Keys while the search panel has focus. `true` means quit.
     fn handle_search_key(&mut self, code: KeyCode) -> bool {
-        let typing = self.search.as_ref().is_some_and(|s| s.typing);
-        if typing {
-            match code {
-                KeyCode::Esc => self.toggle_search(),
-                KeyCode::Enter => self.submit_search(),
-                KeyCode::Backspace => {
-                    if let Some(s) = self.search.as_mut() {
-                        s.query.pop();
+        let Some(search) = self.search.as_mut().filter(|s| s.typing) else {
+            return self.handle_items_key(code);
+        };
+        match code {
+            // The list closes first and the search second, as the GUI's field does.
+            KeyCode::Esc if search.suggestions().is_some() => search.suggestions_hidden = true,
+            KeyCode::Esc => self.toggle_search(),
+            KeyCode::Enter => self.accept_suggestion(),
+            // Arrows only, since every letter has to be typeable. Up from the
+            // first suggestion goes back to the field.
+            KeyCode::Down => {
+                if let Some(items) = search.suggestions_mut() {
+                    if items.state.selected().is_none() {
+                        let first = items.items.iter().position(|i| !i.is_heading());
+                        items.state.select(first);
+                    } else {
+                        items.step(true);
                     }
                 }
-                KeyCode::Char(c) => {
-                    if let Some(s) = self.search.as_mut() {
-                        s.query.push(c);
-                    }
-                }
-                _ => {}
             }
-            return false;
+            KeyCode::Up => {
+                if let Some(items) = search.suggestions_mut() {
+                    let at = items.state.selected();
+                    items.step(false);
+                    if items.state.selected() == at {
+                        items.state.select(None);
+                    }
+                }
+            }
+            KeyCode::Backspace => {
+                search.query.pop();
+                search.edit();
+            }
+            KeyCode::Char(c) => {
+                search.query.push(c);
+                search.edit();
+            }
+            _ => {}
         }
-        self.handle_items_key(code)
+        false
+    }
+
+    /// `↵` while typing: the highlighted suggestion if there is one — a search
+    /// runs, a page opens, a song plays — otherwise a search for what was typed.
+    fn accept_suggestion(&mut self) {
+        enum Chosen {
+            Query(String),
+            Page(Card),
+            Play(Vec<Track>, usize),
+        }
+        let chosen = self
+            .search
+            .as_ref()
+            .and_then(SearchState::suggestions)
+            .and_then(|items| match items.selected()? {
+                Item::Query(q) => Some(Chosen::Query(q.clone())),
+                Item::Card(card) => Some(Chosen::Page(card.clone())),
+                Item::Track { .. } => {
+                    let (tracks, start) = items.section_tracks()?;
+                    Some(Chosen::Play(tracks, start))
+                }
+                Item::Heading(_) => None,
+            });
+        match chosen {
+            Some(Chosen::Query(q)) => {
+                if let Some(s) = self.search.as_mut() {
+                    s.query = q;
+                }
+                self.submit_search();
+            }
+            Some(Chosen::Page(card)) => {
+                // Back from the page lands in the field, list closed, to carry on typing.
+                if let Some(s) = self.search.as_mut() {
+                    s.suggestions_hidden = true;
+                }
+                self.open_page(card.kind, card.id, card.title);
+            }
+            Some(Chosen::Play(tracks, start)) => {
+                if let Some(s) = self.search.as_mut() {
+                    s.suggestions_hidden = true;
+                }
+                self.play_section(tracks, start);
+            }
+            None => self.submit_search(),
+        }
+    }
+
+    /// Asks for suggestions once typing has paused on an input not yet asked
+    /// about. Every tick, since the pause is what triggers it, not a key.
+    fn ask_suggestions(&mut self) {
+        let Some(search) = self.search.as_mut().filter(|s| s.typing) else {
+            return;
+        };
+        let input = search.query.trim().to_string();
+        let paused = search.edited.is_some_and(|t| t.elapsed() >= SUGGEST_AFTER);
+        if input.is_empty()
+            || !paused
+            || input == search.suggestion_asked
+            || search.suggestion_cache.contains_key(&input)
+        {
+            return;
+        }
+        search.suggestion_asked.clone_from(&input);
+        search::spawn_suggestions(
+            &self.lyrics_handle,
+            std::sync::Arc::clone(&self.yt),
+            input,
+            self.search_tx.clone(),
+        );
     }
 
     /// Drain finished searches and edits.
@@ -2212,6 +2402,15 @@ impl App {
                         }
                     }
                 }
+                SearchMsg::Suggested { input, result } => match result {
+                    Ok(found) => {
+                        if let Some(search) = self.search.as_mut() {
+                            search.suggestions_arrived(input, found);
+                        }
+                    }
+                    // Not worth a toast: the search itself still works.
+                    Err(e) => log::debug!("search: suggestions for {input:?} failed: {e}"),
+                },
                 SearchMsg::Edited {
                     edit,
                     playlist,
@@ -2288,6 +2487,10 @@ impl App {
             };
         }
         if let Some(search) = self.search.as_ref() {
+            // The suggestions list has no cover column, so nothing to fetch for.
+            if search.suggestions().is_some() {
+                return None;
+            }
             return search.items.selected()?.cover();
         }
         if self.lyrics_mode {
@@ -3234,6 +3437,7 @@ impl App {
             self.drain_translations();
             self.drain_media();
             self.drain_search();
+            self.ask_suggestions();
             self.drain_pages();
             self.drain_radio();
             self.drain_covers();
@@ -4314,13 +4518,9 @@ impl App {
     /// through what came back — and the keys differ enough that showing both
     /// at once would be a lie about half of them.
     fn search_hints(typing: bool) -> Vec<(&'static str, &'static str)> {
+        // Every printable key types, so only these do anything.
         if typing {
-            return vec![
-                ("↵", "search"),
-                ("Esc", "close"),
-                ("?", "keys"),
-                ("spc", "pause"),
-            ];
+            return vec![("↵", "search"), ("↑/↓", "suggestions"), ("Esc", "close")];
         }
         vec![
             ("↵", "play/open"),
@@ -4886,6 +5086,16 @@ impl App {
         let body = section(frame, area, "Search", Some(Line::from(query)), focused);
         if body.height == 0 || body.width == 0 {
             self.cover_target = None;
+            return;
+        }
+
+        // While typing, the suggestions stand over whatever the last search found.
+        if search.suggestions().is_some() {
+            let playing = self.current_video_id();
+            if let Some(items) = self.search.as_mut().and_then(SearchState::suggestions_mut) {
+                self.cover_target =
+                    render_item_list(frame, body, items, true, playing.as_deref(), None, true);
+            }
             return;
         }
 
@@ -6183,6 +6393,77 @@ mod tests {
 
     /// Following a queue across a playlist that was fetched again — what makes
     /// `a` safe to act on the library rather than only the copy of it here.
+    mod suggestions {
+        use super::super::*;
+
+        fn found(queries: &[&str]) -> Suggestions {
+            Suggestions {
+                queries: queries.iter().map(|q| (*q).to_string()).collect(),
+                ..Suggestions::default()
+            }
+        }
+
+        fn typed(text: &str) -> SearchState {
+            let mut s = SearchState::new();
+            s.query = text.to_string();
+            s.edit();
+            s
+        }
+
+        fn shown(s: &SearchState) -> Vec<String> {
+            s.suggestions().map_or_default(|items| {
+                items
+                    .items
+                    .iter()
+                    .filter_map(|i| match i {
+                        Item::Query(q) => Some(q.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+        }
+
+        #[test]
+        fn an_answer_for_what_is_typed_shows_with_nothing_highlighted() {
+            let mut s = typed("weekn");
+            s.suggestions_arrived("weekn".to_string(), found(&["the weeknd"]));
+            assert_eq!(shown(&s), ["the weeknd"]);
+            assert_eq!(s.suggestions().and_then(|i| i.state.selected()), None);
+        }
+
+        #[test]
+        fn a_late_answer_for_an_older_input_is_kept_but_not_shown() {
+            let mut s = typed("weeknd");
+            s.suggestions_arrived("weekn".to_string(), found(&["the weeknd"]));
+            assert_eq!(shown(&s), Vec::<String>::new());
+            // Backspacing onto it shows it at once, with nothing asked.
+            s.query.pop();
+            s.edit();
+            assert_eq!(shown(&s), ["the weeknd"]);
+        }
+
+        #[test]
+        fn esc_closes_the_list_until_the_next_keystroke() {
+            let mut s = typed("weekn");
+            s.suggestions_arrived("weekn".to_string(), found(&["the weeknd"]));
+            s.suggestions_hidden = true;
+            assert_eq!(shown(&s), Vec::<String>::new());
+            s.query.push('d');
+            s.edit();
+            s.query.pop();
+            s.edit();
+            assert_eq!(shown(&s), ["the weeknd"]);
+        }
+
+        #[test]
+        fn nothing_shows_once_the_search_has_run() {
+            let mut s = typed("weekn");
+            s.suggestions_arrived("weekn".to_string(), found(&["the weeknd"]));
+            s.typing = false;
+            assert_eq!(shown(&s), Vec::<String>::new());
+        }
+    }
+
     mod items {
         use super::super::*;
 
@@ -6322,7 +6603,7 @@ mod tests {
             items
                 .iter()
                 .map(|i| match i {
-                    Item::Heading(t) => t.clone(),
+                    Item::Heading(t) | Item::Query(t) => t.clone(),
                     Item::Card(c) => c.title.clone(),
                     Item::Track { owned: Some(_), .. } => "mine".to_string(),
                     Item::Track { .. } => "track".to_string(),

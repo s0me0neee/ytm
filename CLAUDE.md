@@ -752,8 +752,20 @@ tools/           not a member and not shipped — see `macos-check` above
     section queued behind (`place_off_library` + `Player::play_list`, as the GUI's
     `play_tracks`); on an artist or album it opens that page. `a`/`A` queue a track,
     `Tab`/`Shift+Tab` jump a section, `/` returns to the query line.
-  - **Result lists** (`Items`) are what search and the pages share: `Item` is a heading, a
-    track or a card, and the cursor steps *over* headings (`step`, `jump_section`), so a
+  - **Suggestions** while typing, as the GUI's dropdown has: `search::suggestions` once
+    typing pauses for `SUGGEST_AFTER` (150ms, the GUI's debounce), asked from the event
+    loop's tick (`ask_suggestions`) since the pause is the trigger and no key marks it.
+    Answers are cached per trimmed input, so backspacing shows a known list at once, and one
+    for an input since retyped is filed but not shown. They take the panel over the last
+    results — completions, then artists and albums, then songs — with **nothing
+    highlighted**, so `↵` searches what was typed unless `↓` chose a row. Only the arrows
+    move, since every letter has to type; `↑` off the first row returns to the field. A
+    chosen row acts as its kind does elsewhere: a completion (`Item::Query`) runs, a card
+    opens its page, a song plays its section. `Esc` closes the list first and the search
+    second, as the GUI's field does. While typing, the hint bar names only `↵`, `↑`/`↓`
+    and `Esc`, since `?` and space are characters there.
+  - **Result lists** (`Items`) are what search, suggestions and the pages share: `Item` is a
+    heading, a track, a card or a completion, and the cursor steps *over* headings (`step`, `jump_section`), so a
     selected row is never a label. `section_tracks` is the run of tracks around the cursor —
     an album, a page's top songs, search's songs — which is what `↵` queues.
     `render_item_list` draws one, with the detail column beside it where covers can be
@@ -1131,7 +1143,7 @@ Lyrics mode off ⇒ unchanged 200 ms, so there is no idle cost.
 | `P` | Add the selected song (or the playing one in lyrics mode or the playlists panel) to one of your playlists, or to a new one |
 | `g` / `G` | Open the selected song's album / artist page (`Esc` goes back) |
 | `Tab` / `Shift+Tab` | (in search results or an artist page) Next / previous section |
-| `s` | Search YouTube Music (`↵` play or open, `a` queue, `P` add to a playlist, `/` edit query) |
+| `s` | Search YouTube Music (suggestions while typing, `↑`/`↓` to pick one; `↵` play or open, `a` queue, `P` add to a playlist, `/` edit query) |
 | `y` | Toggle lyrics panel |
 | `c` | (in lyrics mode) Choose a different lrclib record |
 | `i` | (in lyrics mode) Toggle the translation under each line, from the free endpoint |
