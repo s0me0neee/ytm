@@ -169,7 +169,7 @@ fn new_enough(version: &str) -> bool {
 }
 
 fn yt_dlp_version() -> Option<String> {
-    let out = Command::new("yt-dlp").arg("--version").output().ok()?;
+    let out = crate::ytdlp::command().arg("--version").output().ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -353,7 +353,7 @@ mod tests {
         };
         let jar = dir.join("cookies.txt");
         std::fs::write(&jar, crate::download::cookies_txt(&header)).unwrap();
-        let out = Command::new("yt-dlp")
+        let out = crate::ytdlp::command()
             .args([
                 "--cookies",
                 &jar.to_string_lossy(),

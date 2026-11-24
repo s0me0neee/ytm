@@ -87,9 +87,10 @@ pub fn save(state: &AppState) {
 
     // The *effective* volume, so quitting while muted doesn't come back at
     // zero with the mute forgotten.
-    if let Err(e) = persistence::save_settings(&persistence::Settings {
-        volume: player.effective_volume(),
-    }) {
+    // Read back first, so a setting this frontend doesn't touch survives.
+    let mut settings = persistence::load_settings();
+    settings.volume = player.effective_volume();
+    if let Err(e) = persistence::save_settings(&settings) {
         log::warn!("failed to save settings: {e}");
     }
 }

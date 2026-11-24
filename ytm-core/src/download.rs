@@ -305,7 +305,7 @@ fn yt_dlp(
     };
     // yt-dlp's output template reads `%(...)`, so a literal % in a title has to be doubled.
     let template = format!("{}.%(ext)s", stem.to_string_lossy().replace('%', "%%"));
-    let mut cmd = Command::new("yt-dlp");
+    let mut cmd = crate::ytdlp::command();
     cmd.args([
         "--no-playlist",
         "--quiet",

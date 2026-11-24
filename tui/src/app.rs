@@ -3400,9 +3400,10 @@ impl App {
             log::warn!("failed to save queue: {e}");
         }
 
-        if let Err(e) = persistence::save_settings(&persistence::Settings {
-            volume: self.player.effective_volume(),
-        }) {
+        // Read back first, so a setting this frontend doesn't touch survives.
+        let mut settings = persistence::load_settings();
+        settings.volume = self.player.effective_volume();
+        if let Err(e) = persistence::save_settings(&settings) {
             log::warn!("failed to save settings: {e}");
         }
 

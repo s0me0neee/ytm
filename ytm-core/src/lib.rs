@@ -77,6 +77,7 @@ pub mod search;
 pub mod session;
 pub mod shutdown;
 pub mod translate;
+pub mod ytdlp;
 
 pub use config::Config;
 pub use cover::{Cover, CoverMsg};

@@ -6,7 +6,7 @@
 //! case this thread hangs, not the whole process.
 
 use std::collections::{HashMap, HashSet};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -355,7 +355,7 @@ const STOPPED_POLL: Duration = Duration::from_secs(5);
 /// [`serves_whole_file`] before mpv is handed it.
 fn yt_dlp_url(video_id: &str) -> Option<String> {
     let yt_url = format!("https://music.youtube.com/watch?v={video_id}");
-    let out = Command::new("yt-dlp")
+    let out = crate::ytdlp::command()
         .args([
             "-f",
             "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio",
@@ -583,18 +583,12 @@ fn run(
     audio: crate::config::Audio,
     changed: Arc<tokio::sync::Notify>,
 ) {
-    #[cfg(windows)]
-    let which_cmd = "where";
-    #[cfg(not(windows))]
-    let which_cmd = "which";
-    match Command::new(which_cmd).arg("yt-dlp").output() {
-        Ok(o) if o.status.success() => {
-            log::info!(
-                "[audio] yt-dlp found at {}",
-                String::from_utf8_lossy(&o.stdout).trim()
-            );
+    // The newest of them, not whichever `PATH` finds first — see `ytdlp`.
+    match crate::ytdlp::find() {
+        Some(path) => {
+            log::info!("[audio] yt-dlp found at {}", path.display());
         }
-        _ => {
+        None => {
             let msg = "yt-dlp not found — install with: brew install yt-dlp".to_string();
             log::error!("[audio] {msg}");
             lock_state(&state).error = Some(msg);
@@ -610,7 +604,13 @@ fn run(
             "ytdl-format",
             "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio",
         )?;
-        init.set_property("script-opts", "ytdl_hook-ytdl_path=yt-dlp")?;
+        // mpv's own fallback shelled out to whatever `PATH` named, which is how
+        // an old Homebrew copy stayed in charge; give it the same one we use.
+        let hook = crate::ytdlp::find().map_or_else(
+            || "ytdl_hook-ytdl_path=yt-dlp".to_string(),
+            |p| format!("ytdl_hook-ytdl_path={}", p.display()),
+        );
+        init.set_property("script-opts", hook)?;
         init.set_property("gapless-audio", "yes")?;
         init.set_property("audio-display", "no")?;
 
