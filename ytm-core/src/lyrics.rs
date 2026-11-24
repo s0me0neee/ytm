@@ -463,21 +463,17 @@ pub struct TrackLyrics {
     pub kind: LyricsKind,
 }
 
-/// A record as `lyrics.json` keeps it, so a downloaded song's lyrics show with
-/// no network. [`TrackLyrics`] itself isn't serialisable: its lines are
-/// `lrclib`'s type.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+/// A record as a downloaded song's `.lrc` keeps it, so its lyrics show with no
+/// network — see [`Self::to_lrc`] and [`Self::from_lrc`].
+#[derive(Debug, Clone, PartialEq)]
 pub struct StoredLyrics {
     pub id: u64,
     pub track_name: String,
     pub artist_name: String,
     pub album_name: String,
     pub duration: Option<f64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub synced: Vec<(f64, String)>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plain: Vec<String>,
-    #[serde(default)]
     pub instrumental: bool,
 }
 
@@ -535,17 +531,27 @@ impl StoredLyrics {
         }
     }
 
-    /// The lyrics as an `.lrc` file, which other players read beside the audio.
+    /// The lyrics as an `.lrc` file: what the app reads offline, and what
+    /// other players read too.
+    ///
+    /// The standard header, plus two tags other players ignore: `lrclib` is the
+    /// record's id — what `translations.json` is keyed by, so a bought AI
+    /// translation still finds these words offline — and `instrumental`, so an
+    /// instrumental reads back as one rather than as missing. Plain lyrics
+    /// are written untimed, which [`Self::from_lrc`] reads back as plain.
     #[must_use]
-    pub fn to_lrc(&self) -> Option<String> {
-        if self.instrumental || (self.synced.is_empty() && self.plain.is_empty()) {
-            return None;
-        }
+    pub fn to_lrc(&self) -> String {
         let mut out = format!(
-            "[ti:{}]\n[ar:{}]\n[al:{}]\n",
-            self.track_name, self.artist_name, self.album_name
+            "[ti:{}]\n[ar:{}]\n[al:{}]\n[lrclib:{}]\n",
+            self.track_name, self.artist_name, self.album_name, self.id
         );
-        if self.synced.is_empty() {
+        if let Some(d) = self.duration {
+            let secs = d.max(0.0).round() as u64;
+            out.push_str(&format!("[length:{}:{:02}]\n", secs / 60, secs % 60));
+        }
+        if self.instrumental {
+            out.push_str("[instrumental:yes]\n");
+        } else if self.synced.is_empty() {
             for line in &self.plain {
                 out.push_str(line);
                 out.push('\n');
@@ -555,7 +561,45 @@ impl StoredLyrics {
                 out.push_str(&format!("[{}]{text}\n", lrc_stamp(*at)));
             }
         }
-        Some(out)
+        out
+    }
+
+    /// Reads what [`Self::to_lrc`] wrote. `None` for a file that isn't one —
+    /// no `lrclib` id, which every file the app writes carries.
+    #[must_use]
+    pub fn from_lrc(text: &str) -> Option<Self> {
+        let mut tags = std::collections::HashMap::new();
+        let mut body = Vec::new();
+        for line in text.lines().map(|l| l.trim_end_matches('\r')) {
+            // A header tag: `[name:value]` with a word for a name, not a timestamp.
+            if let Some(inner) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']'))
+                && let Some((name, value)) = inner.split_once(':')
+                && !name.is_empty()
+                && name.chars().all(|c| c.is_ascii_alphabetic())
+            {
+                tags.insert(name.to_string(), value.trim().to_string());
+            } else {
+                body.push(line.to_string());
+            }
+        }
+        let id = tags.get("lrclib")?.parse().ok()?;
+        let duration = tags.get("length").and_then(|l| {
+            let (m, s) = l.split_once(':')?;
+            Some(m.parse::<f64>().ok()? * 60.0 + s.parse::<f64>().ok()?)
+        });
+        let synced: Vec<(f64, String)> = parse_lrc(text).into_iter().map(|l| (l.at, l.text)).collect();
+        let instrumental = tags.get("instrumental").is_some_and(|v| v == "yes");
+        let tag = |name: &str| tags.get(name).cloned().unwrap_or_default();
+        Some(Self {
+            id,
+            track_name: tag("ti"),
+            artist_name: tag("ar"),
+            album_name: tag("al"),
+            duration,
+            plain: if synced.is_empty() && !instrumental { body } else { Vec::new() },
+            synced,
+            instrumental,
+        })
     }
 }
 
@@ -1296,6 +1340,61 @@ pub fn spawn_choices(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── the .lrc a download keeps ────────────────────────────────────────────
+
+    fn record(kind: LyricsKind) -> TrackLyrics {
+        TrackLyrics {
+            id: 7_340_026,
+            track_name: "PLANET".into(),
+            artist_name: "ラムジ".into(),
+            album_name: "3ラムジ".into(),
+            duration: Some(244.0),
+            timing_mismatch: false,
+            relevance: 3,
+            kind,
+        }
+    }
+
+    fn round_trip(kind: LyricsKind) -> (String, StoredLyrics) {
+        let stored = StoredLyrics::from(&record(kind));
+        let lrc = stored.to_lrc();
+        let back = StoredLyrics::from_lrc(&lrc).expect("reads back");
+        assert_eq!(back, stored, "{lrc}");
+        (lrc, back)
+    }
+
+    #[test]
+    fn synced_lyrics_survive_an_lrc() {
+        let (lrc, back) = round_trip(LyricsKind::Synced(vec![
+            LyricLine { at: 1.5, text: "どうやって".into() },
+            LyricLine { at: 61.25, text: String::new() },
+            LyricLine { at: 70.0, text: "two".into() },
+        ]));
+        assert!(lrc.starts_with("[ti:PLANET]\n[ar:ラムジ]\n[al:3ラムジ]\n[lrclib:7340026]\n[length:4:04]\n"), "{lrc}");
+        assert!(lrc.contains("[00:01.50]どうやって\n[01:01.25]\n[01:10.00]two\n"), "{lrc}");
+        // The id is what a bought AI translation is keyed by.
+        assert_eq!(back.to_track_lyrics().id, 7_340_026);
+    }
+
+    #[test]
+    fn plain_lyrics_are_written_untimed_and_read_back_plain() {
+        let (lrc, back) = round_trip(LyricsKind::Plain(vec!["one".into(), String::new(), "two".into()]));
+        assert!(lrc.ends_with("one\n\ntwo\n"), "{lrc}");
+        assert!(!back.to_track_lyrics().is_synced());
+    }
+
+    #[test]
+    fn an_instrumental_reads_back_as_one_rather_than_as_missing() {
+        let (lrc, back) = round_trip(LyricsKind::Instrumental);
+        assert!(lrc.contains("[instrumental:yes]"), "{lrc}");
+        assert!(matches!(back.to_track_lyrics().kind, LyricsKind::Instrumental));
+    }
+
+    #[test]
+    fn an_lrc_the_app_did_not_write_is_not_taken_for_one() {
+        assert_eq!(StoredLyrics::from_lrc("[ti:x]\n[00:01.00]hello\n"), None);
+    }
 
     fn q(duration: Option<f64>) -> LyricsQuery {
         LyricsQuery {

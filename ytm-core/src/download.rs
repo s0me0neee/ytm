@@ -141,23 +141,33 @@ impl Downloads {
     /// Drops a download and deletes its files, and the folders they leave empty.
     pub fn remove(&mut self, video_id: &str) -> Option<Download> {
         let gone = self.items.remove(video_id)?;
-        for path in [gone.path.clone(), gone.path.with_extension("lrc")] {
+        for path in std::iter::once(gone.path.clone()).chain(lyrics_path(&gone.path)) {
             if let Err(e) = std::fs::remove_file(&path)
                 && e.kind() != std::io::ErrorKind::NotFound
             {
                 log::warn!("download: couldn't delete {}: {e}", path.display());
             }
         }
-        // Album folder, then artist folder; `remove_dir` refuses one that isn't empty.
-        let mut dir = gone.path.parent();
-        for _ in 0..2 {
-            let Some(d) = dir else { break };
-            if std::fs::remove_dir(d).is_err() {
-                break;
-            }
-            dir = d.parent();
-        }
         Some(gone)
+    }
+
+    /// A downloaded song's lyrics, from its `.lrc` in `lyrics/` — what the
+    /// app shows offline. `None` when it has none, or isn't downloaded.
+    #[must_use]
+    pub fn lyrics(&self, video_id: &str) -> Option<crate::lyrics::TrackLyrics> {
+        let path = lyrics_path(&self.items.get(video_id)?.path)?;
+        let text = std::fs::read_to_string(path).ok()?;
+        StoredLyrics::from_lrc(&text).map(|l| l.to_track_lyrics())
+    }
+
+    /// Rewrites a downloaded song's `.lrc` with the lyrics just shown for it,
+    /// so offline shows what was last seen online — a `c` choice included.
+    /// Does nothing for a song that isn't downloaded.
+    pub fn write_lyrics(&self, video_id: &str, lyrics: &crate::lyrics::TrackLyrics) {
+        let Some(download) = self.items.get(video_id) else { return };
+        if let Err(e) = write_lrc(&download.path, &StoredLyrics::from(lyrics)) {
+            log::warn!("download: couldn't write the lyrics for {video_id}: {e}");
+        }
     }
 
     pub fn set_synced(&mut self, playlist_id: &str, on: bool) {
@@ -224,24 +234,38 @@ fn clean(name: &str) -> String {
     }
 }
 
-/// `dir/Artist/Album/Title [id]`, with no extension — yt-dlp adds the one it
-/// ends up writing. The id keeps two songs of the same name apart.
+/// `dir/Artist - Title [id]`, with no extension — yt-dlp adds the one it ends
+/// up writing. Every song in the one folder: the artist is in the name so it
+/// can be found there, and the id keeps two songs of the same name apart.
 #[must_use]
 pub fn target_stem(dir: &Path, track: &Track) -> Option<PathBuf> {
     let id = track.video_id.as_deref().filter(|id| !id.is_empty())?;
     let artist = track.artists.first().map_or("Unknown Artist", |a| a.name.as_str());
-    let album = track
-        .album
-        .as_ref()
-        .map(|a| a.name.as_str())
-        .filter(|a| !a.trim().is_empty())
-        .unwrap_or("Singles");
     let title = track.title.as_deref().unwrap_or(id);
-    Some(
-        dir.join(clean(artist))
-            .join(clean(album))
-            .join(format!("{} [{}]", clean(title), clean(id))),
-    )
+    Some(dir.join(format!("{} - {} [{}]", clean(artist), clean(title), clean(id))))
+}
+
+/// The folder a download's lyrics go in, beside the songs.
+pub const LYRICS_DIR: &str = "lyrics";
+
+/// Where the lyrics for the song at `audio` live: `lyrics/` beside it, under
+/// the same name as an `.lrc`.
+#[must_use]
+pub fn lyrics_path(audio: &Path) -> Option<PathBuf> {
+    // Appended, not `with_extension`: that would read "Mr. Brightside"'s dot as
+    // the start of an extension and write `Mr.lrc`.
+    let mut name = audio.file_stem()?.to_os_string();
+    name.push(".lrc");
+    Some(audio.parent()?.join(LYRICS_DIR).join(name))
+}
+
+/// Writes `lyrics` as the `.lrc` for the song at `audio`.
+fn write_lrc(audio: &Path, lyrics: &StoredLyrics) -> std::io::Result<()> {
+    let path = lyrics_path(audio).ok_or_else(|| std::io::Error::other("no file name"))?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, lyrics.to_lrc())
 }
 
 /// A `Cookie:` header as the Netscape cookies file yt-dlp reads.
@@ -405,11 +429,10 @@ fn yt_dlp(
 /// A download's progress, or its end.
 pub enum DownloadMsg {
     Progress { video_id: String, percent: f32 },
-    /// `lyrics` is for the frontend to [`keep`](crate::persistence::LyricsOverrides::keep).
+    /// The file is written, and its lyrics with it in `lyrics/` where lrclib had any.
     Done {
         video_id: String,
         download: Box<Download>,
-        lyrics: Option<StoredLyrics>,
         reason: Reason,
     },
     Failed { video_id: String, title: String, error: String },
@@ -474,7 +497,7 @@ impl Downloader {
                     return;
                 }
             };
-            let lyrics = this.lyrics_for(&track, lyrics_override, &fetched.path).await;
+            this.lyrics_for(&track, lyrics_override, &fetched.path).await;
             log::info!("download: {video_id} → {} ({})", fetched.path.display(), fetched.format);
             let download = Download {
                 track,
@@ -486,7 +509,6 @@ impl Downloader {
             let _ = this.tx.send(DownloadMsg::Done {
                 video_id,
                 download: Box::new(download),
-                lyrics,
                 reason,
             });
         });
@@ -525,23 +547,20 @@ impl Downloader {
         yt_dlp(video_id, &stem, None, report)
     }
 
-    /// The song's lyrics, saved beside it as `.lrc` too. `None` when lrclib has none.
-    async fn lyrics_for(&self, track: &Track, override_id: Option<u64>, audio: &Path) -> Option<StoredLyrics> {
-        let query = LyricsQuery::from_track(track)?;
+    /// Writes the song's lyrics into `lyrics/`, where lrclib has any.
+    async fn lyrics_for(&self, track: &Track, override_id: Option<u64>, audio: &Path) {
+        let Some(query) = LyricsQuery::from_track(track) else { return };
         let found = match self.lyrics.best_for(&query, override_id).await {
-            Ok(found) => found?,
+            Ok(Some(found)) => found,
+            Ok(None) => return,
             Err(e) => {
                 log::warn!("download: lyrics lookup failed: {e}");
-                return None;
+                return;
             }
         };
-        let stored = StoredLyrics::from(&found);
-        if let Some(lrc) = stored.to_lrc()
-            && let Err(e) = std::fs::write(audio.with_extension("lrc"), lrc)
-        {
-            log::warn!("download: couldn't write lyrics beside {}: {e}", audio.display());
+        if let Err(e) = write_lrc(audio, &StoredLyrics::from(&found)) {
+            log::warn!("download: couldn't write the lyrics for {}: {e}", audio.display());
         }
-        Some(stored)
     }
 }
 
@@ -619,12 +638,46 @@ mod tests {
     }
 
     #[test]
-    fn a_download_is_filed_under_artist_and_album() {
+    fn every_song_goes_in_the_one_folder_named_for_its_artist_and_title() {
         let t = track("abc", "Song: Part 2?", "AC/DC", Some("Live ..."));
         let stem = target_stem(Path::new("/m"), &t).unwrap();
-        assert_eq!(stem, Path::new("/m/AC_DC/Live/Song_ Part 2_ [abc]"));
-        let single = target_stem(Path::new("/m"), &track("x", "T", "A", None)).unwrap();
-        assert_eq!(single, Path::new("/m/A/Singles/T [x]"));
+        assert_eq!(stem, Path::new("/m/AC_DC - Song_ Part 2_ [abc]"));
+    }
+
+    #[test]
+    fn lyrics_go_in_their_own_folder_under_the_songs_name() {
+        let audio = Path::new("/m/The Killers - Mr. Brightside [x1].m4a");
+        // The dot in the title is not the extension.
+        assert_eq!(
+            lyrics_path(audio).unwrap(),
+            Path::new("/m/lyrics/The Killers - Mr. Brightside [x1].lrc")
+        );
+    }
+
+    #[test]
+    fn deleting_a_download_takes_its_lyrics_with_it_and_keeps_the_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let audio = dir.path().join("A - T [a].m4a");
+        std::fs::write(&audio, b"x").unwrap();
+        let lyrics = crate::lyrics::TrackLyrics {
+            id: 9,
+            track_name: "T".into(),
+            artist_name: "A".into(),
+            album_name: String::new(),
+            duration: None,
+            timing_mismatch: false,
+            relevance: 0,
+            kind: crate::lyrics::LyricsKind::Plain(vec!["la".into()]),
+        };
+        let mut d = Downloads::default();
+        d.insert("a".into(), download(&track("a", "T", "A", None), audio.clone()), &Reason::Manual);
+        d.write_lyrics("a", &lyrics);
+        assert_eq!(d.lyrics("a").map(|l| l.id), Some(9), "the app reads back what it wrote");
+        let lrc = lyrics_path(&audio).unwrap();
+        assert!(lrc.is_file());
+        d.remove("a");
+        assert!(!audio.exists() && !lrc.exists());
+        assert!(dir.path().join(LYRICS_DIR).is_dir(), "other songs' lyrics live there too");
     }
 
     #[test]

@@ -204,19 +204,10 @@ fn handle(app: &AppHandle, state: &AppState, msg: DownloadMsg) {
         DownloadMsg::Done {
             video_id,
             download,
-            lyrics,
             reason,
         } => {
             if let Ok(mut player) = state.player.lock() {
                 player.set_download(&video_id, Some(download.path.clone()));
-            }
-            if let Some(lyrics) = lyrics
-                && let Ok(mut overrides) = state.lyrics_overrides.lock()
-            {
-                overrides.keep(&video_id, lyrics);
-                if let Err(e) = persistence::save_lyrics_overrides(&overrides) {
-                    log::warn!("failed to save lyrics: {e}");
-                }
             }
             let title = download.track.title.clone().unwrap_or_default();
             if let Ok(mut index) = d.index.lock() {
@@ -350,14 +341,6 @@ fn delete(app: &AppHandle, state: &AppState, ids: &[String]) {
     if let Ok(mut player) = state.player.lock() {
         for id in ids {
             player.set_download(id, None);
-        }
-    }
-    if let Ok(mut overrides) = state.lyrics_overrides.lock() {
-        for id in ids {
-            overrides.forget(id);
-        }
-        if let Err(e) = persistence::save_lyrics_overrides(&overrides) {
-            log::warn!("failed to save lyrics: {e}");
         }
     }
     if let Ok(mut orphans) = state.downloads.orphans.lock() {

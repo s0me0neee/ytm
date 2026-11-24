@@ -4,7 +4,6 @@
 use std::time::Instant;
 
 use ytm_core::download::{DOWNLOADS_PLAYLIST_ID, DownloadMsg, Reason};
-use ytm_core::lyrics::StoredLyrics;
 use ytm_core::premium;
 use ytm_core::{Source, Track, persistence};
 
@@ -279,12 +278,11 @@ impl App {
             }
         };
         for id in &ids {
+            // Its `.lrc` in `lyrics/` goes with it.
             self.downloads.remove(id);
             self.player.set_download(id, None);
-            self.lyrics_overrides.forget(id);
             self.orphans.retain(|o| o != id);
         }
-        self.lyrics_dirty = true;
         self.save_downloads();
         self.notify(match ids.len() {
             1 => "Download deleted".to_string(),
@@ -306,16 +304,11 @@ impl App {
                 DownloadMsg::Done {
                     video_id,
                     download,
-                    lyrics,
                     reason,
                 } => {
                     self.downloading.remove(&video_id);
                     self.player
                         .set_download(&video_id, Some(download.path.clone()));
-                    if let Some(lyrics) = lyrics {
-                        self.lyrics_overrides.keep(&video_id, lyrics);
-                        self.lyrics_dirty = true;
-                    }
                     let title = download.track.title.clone().unwrap_or_default();
                     self.downloads.insert(video_id, *download, &reason);
                     self.download_batch.0 = self.download_batch.0.saturating_add(1);
@@ -341,10 +334,6 @@ impl App {
         }
         if landed {
             self.save_downloads();
-            // Written as each lands rather than at exit, so a crash keeps the lyrics too.
-            if let Err(e) = persistence::save_lyrics_overrides(&self.lyrics_overrides) {
-                log::warn!("failed to save lyrics: {e}");
-            }
         }
     }
 
@@ -359,18 +348,12 @@ impl App {
         });
     }
 
-    /// A downloaded song's lyrics just shown online are what it shows offline too.
-    pub(super) fn keep_lyrics_if_downloaded(
-        &mut self,
-        video_id: &str,
-        lyrics: &ytm_core::TrackLyrics,
-    ) {
-        if self.offline || !self.downloads.contains(video_id) {
-            return;
+    /// A downloaded song's lyrics just shown online are what it shows offline
+    /// too: its `.lrc` is rewritten with them.
+    pub(super) fn keep_lyrics_if_downloaded(&self, video_id: &str, lyrics: &ytm_core::TrackLyrics) {
+        if !self.offline {
+            self.downloads.write_lyrics(video_id, lyrics);
         }
-        self.lyrics_overrides
-            .keep(video_id, StoredLyrics::from(lyrics));
-        self.lyrics_dirty = true;
     }
 
     // ── playing from disk ────────────────────────────────────────────────────
@@ -509,13 +492,13 @@ impl App {
 
     // ── offline lyrics ───────────────────────────────────────────────────────
 
-    /// Offline, a song's lyrics are whatever `lyrics.json` kept for it.
+    /// Offline, a song's lyrics are its `.lrc` in the downloads' `lyrics/`.
     /// Answers `true` when that settled the question.
     pub(super) fn offline_lyrics(&mut self, video_id: &str) -> bool {
         if !self.offline {
             return false;
         }
-        let entry = match self.lyrics_overrides.stored(video_id) {
+        let entry = match self.downloads.lyrics(video_id) {
             Some(found) => super::LyricsEntry::Ready(Box::new(found)),
             None => super::LyricsEntry::Missing,
         };

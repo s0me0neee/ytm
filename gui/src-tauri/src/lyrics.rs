@@ -99,12 +99,14 @@ fn query_for(state: &AppState, playlist: usize, song: usize) -> Result<(LyricsQu
 pub async fn get_lyrics(state: State<'_, AppState>, playlist: usize, song: usize) -> Result<Option<LyricsView>, String> {
     crate::state::off_main(&state, move |state| {
         let (query, video_id) = query_for(state, playlist, song)?;
-        let (override_id, stored) = {
-            let overrides = state.lyrics_overrides.lock().map_err(|e| e.to_string())?;
-            (overrides.get(&video_id), overrides.stored(&video_id))
-        };
-        // Offline, a downloaded song's lyrics are whatever `lyrics.json` kept.
+        let override_id = state
+            .lyrics_overrides
+            .lock()
+            .map_err(|e| e.to_string())?
+            .get(&video_id);
+        // Offline, a downloaded song's lyrics are its `.lrc` in the downloads' `lyrics/`.
         if state.downloads.is_offline() {
+            let stored = state.downloads.index.lock().map_err(|e| e.to_string())?.lyrics(&video_id);
             return Ok(stored.map(|record| {
                 let overridden = override_id == Some(record.id);
                 view_of(record, overridden)
@@ -131,17 +133,8 @@ pub async fn get_lyrics(state: State<'_, AppState>, playlist: usize, song: usize
 /// A downloaded song's lyrics as just shown online are what it shows offline,
 /// so a `c` choice made today is still the one on screen on a plane tomorrow.
 fn keep_if_downloaded(state: &AppState, video_id: &str, record: &TrackLyrics) {
-    if !state.downloads.index.lock().is_ok_and(|i| i.contains(video_id)) {
-        return;
-    }
-    let Ok(_save) = crate::state::SAVE_LOCK.lock() else { return };
-    let snapshot = {
-        let Ok(mut overrides) = state.lyrics_overrides.lock() else { return };
-        overrides.keep(video_id, ytm_core::lyrics::StoredLyrics::from(record));
-        overrides.clone()
-    };
-    if let Err(e) = persistence::save_lyrics_overrides(&snapshot) {
-        log::warn!("could not keep the lyrics for offline: {e}");
+    if let Ok(index) = state.downloads.index.lock() {
+        index.write_lyrics(video_id, record);
     }
 }
 
