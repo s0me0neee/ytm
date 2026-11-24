@@ -1,0 +1,798 @@
+//! Downloads for offline play: yt-dlp writes the file, this keeps the index.
+//!
+//! Each download is the audio YouTube serves, never re-encoded — the Premium
+//! 256 kbps AAC (format 141) where the session can get it, the ~130 kbps Opus
+//! (251) otherwise — tagged and given a square cover by ffmpeg where it is
+//! installed, with its lyrics beside it as an `.lrc` and in the index, so they
+//! show with no network.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, OnceLock};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::Result;
+use crate::library::{Library, Playlist, Track};
+use crate::lyrics::{LyricLine, LyricsKind, LyricsQuery, LyricsService, TrackLyrics};
+use crate::session::{app_config_dir, browser_json_path, downloads_path, write_private};
+
+/// yt-dlp runs at once. Two keeps a playlist moving without looking like a scraper.
+const PARALLEL: usize = 2;
+
+/// The synthetic playlist an offline start lists every download in.
+pub const DOWNLOADS_PLAYLIST_ID: &str = "__downloads__";
+
+/// Lyrics kept with a download.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredLyrics {
+    pub id: u64,
+    pub track_name: String,
+    pub artist_name: String,
+    pub album_name: String,
+    pub duration: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub synced: Vec<(f64, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plain: Vec<String>,
+    #[serde(default)]
+    pub instrumental: bool,
+}
+
+impl From<&TrackLyrics> for StoredLyrics {
+    fn from(l: &TrackLyrics) -> Self {
+        let (synced, plain, instrumental) = match &l.kind {
+            LyricsKind::Synced(lines) => (
+                lines.iter().map(|x| (x.at, x.text.clone())).collect(),
+                Vec::new(),
+                false,
+            ),
+            LyricsKind::Plain(lines) => (Vec::new(), lines.clone(), false),
+            LyricsKind::Instrumental => (Vec::new(), Vec::new(), true),
+        };
+        Self {
+            id: l.id,
+            track_name: l.track_name.clone(),
+            artist_name: l.artist_name.clone(),
+            album_name: l.album_name.clone(),
+            duration: l.duration,
+            synced,
+            plain,
+            instrumental,
+        }
+    }
+}
+
+impl StoredLyrics {
+    #[must_use]
+    pub fn to_track_lyrics(&self) -> TrackLyrics {
+        let kind = if self.instrumental {
+            LyricsKind::Instrumental
+        } else if self.synced.is_empty() {
+            LyricsKind::Plain(self.plain.clone())
+        } else {
+            LyricsKind::Synced(
+                self.synced
+                    .iter()
+                    .map(|(at, text)| LyricLine {
+                        at: *at,
+                        text: text.clone(),
+                    })
+                    .collect(),
+            )
+        };
+        TrackLyrics {
+            id: self.id,
+            track_name: self.track_name.clone(),
+            artist_name: self.artist_name.clone(),
+            album_name: self.album_name.clone(),
+            duration: self.duration,
+            timing_mismatch: false,
+            relevance: 0,
+            kind,
+        }
+    }
+
+    /// The lyrics as an `.lrc` file, which other players read beside the audio.
+    #[must_use]
+    pub fn to_lrc(&self) -> Option<String> {
+        if self.instrumental || (self.synced.is_empty() && self.plain.is_empty()) {
+            return None;
+        }
+        let mut out = format!(
+            "[ti:{}]\n[ar:{}]\n[al:{}]\n",
+            self.track_name, self.artist_name, self.album_name
+        );
+        if self.synced.is_empty() {
+            for line in &self.plain {
+                out.push_str(line);
+                out.push('\n');
+            }
+        } else {
+            for (at, text) in &self.synced {
+                out.push_str(&format!("[{}]{text}\n", lrc_stamp(*at)));
+            }
+        }
+        Some(out)
+    }
+}
+
+/// `[mm:ss.xx]`'s inside, from seconds.
+fn lrc_stamp(at: f64) -> String {
+    let centis = (at.max(0.0) * 100.0).round() as u64;
+    format!("{:02}:{:02}.{:02}", centis / 6000, centis / 100 % 60, centis % 100)
+}
+
+/// One downloaded song.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Download {
+    pub track: Track,
+    pub path: PathBuf,
+    /// What yt-dlp chose — `141 mp4a.40.2 256k` — so the quality is on record.
+    pub format: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lyrics: Option<StoredLyrics>,
+    /// Asked for by itself, so no playlist leaving it makes it an orphan.
+    #[serde(default)]
+    pub manual: bool,
+    /// The synced playlists holding it, by id.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub playlists: BTreeSet<String>,
+}
+
+/// Why a song is being downloaded, which decides when it stops being wanted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reason {
+    Manual,
+    Playlist(String),
+}
+
+/// What a synced playlist's current tracks ask for.
+#[derive(Debug, Default)]
+pub struct SyncPlan {
+    /// In the playlist and not downloaded yet.
+    pub wanted: Vec<Track>,
+    /// Downloaded only for playlists that no longer hold them: offered for deletion.
+    pub orphans: Vec<String>,
+}
+
+/// `downloads.json`: every download, and which playlists are kept synced.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Downloads {
+    #[serde(default)]
+    pub items: BTreeMap<String, Download>,
+    #[serde(default)]
+    pub synced: BTreeSet<String>,
+}
+
+impl Downloads {
+    #[must_use]
+    pub fn load() -> Self {
+        std::fs::read_to_string(downloads_path())
+            .ok()
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) -> Result<()> {
+        write_private(&downloads_path(), &serde_json::to_string_pretty(self)?)
+    }
+
+    /// Whether `video_id` is downloaded, by the index alone — cheap enough to
+    /// ask for every row of every frame.
+    #[must_use]
+    pub fn contains(&self, video_id: &str) -> bool {
+        self.items.contains_key(video_id)
+    }
+
+    /// The file for `video_id`, if the index has one and it is still on disk.
+    #[must_use]
+    pub fn file(&self, video_id: &str) -> Option<&Path> {
+        let path = self.items.get(video_id)?.path.as_path();
+        path.is_file().then_some(path)
+    }
+
+    /// Every download whose file is still there, for the player to look up.
+    #[must_use]
+    pub fn files(&self) -> HashMap<String, PathBuf> {
+        self.items
+            .iter()
+            .filter(|(_, d)| d.path.is_file())
+            .map(|(id, d)| (id.clone(), d.path.clone()))
+            .collect()
+    }
+
+    /// Files a finished download, keeping what an earlier one of the same song
+    /// already said about why it is wanted.
+    pub fn insert(&mut self, video_id: String, mut download: Download, reason: &Reason) {
+        if let Some(old) = self.items.remove(&video_id) {
+            download.manual |= old.manual;
+            download.playlists.extend(old.playlists);
+        }
+        match reason {
+            Reason::Manual => download.manual = true,
+            Reason::Playlist(id) => {
+                download.playlists.insert(id.clone());
+            }
+        }
+        self.items.insert(video_id, download);
+    }
+
+    /// Drops a download and deletes its files, and the folders they leave empty.
+    pub fn remove(&mut self, video_id: &str) -> Option<Download> {
+        let gone = self.items.remove(video_id)?;
+        for path in [gone.path.clone(), gone.path.with_extension("lrc")] {
+            if let Err(e) = std::fs::remove_file(&path)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                log::warn!("download: couldn't delete {}: {e}", path.display());
+            }
+        }
+        // Album folder, then artist folder; `remove_dir` refuses one that isn't empty.
+        let mut dir = gone.path.parent();
+        for _ in 0..2 {
+            let Some(d) = dir else { break };
+            if std::fs::remove_dir(d).is_err() {
+                break;
+            }
+            dir = d.parent();
+        }
+        Some(gone)
+    }
+
+    pub fn set_synced(&mut self, playlist_id: &str, on: bool) {
+        if on {
+            self.synced.insert(playlist_id.to_string());
+        } else {
+            self.synced.remove(playlist_id);
+            // Its songs stay; they are just no longer held by it.
+            for d in self.items.values_mut() {
+                d.playlists.remove(playlist_id);
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn is_synced(&self, playlist_id: &str) -> bool {
+        self.synced.contains(playlist_id)
+    }
+
+    /// Brings the index up to date with a synced playlist's tracks as just
+    /// fetched, and says what to download and what has been left behind.
+    pub fn sync(&mut self, playlist_id: &str, songs: &[Track]) -> SyncPlan {
+        let ids: HashSet<&str> = songs.iter().filter_map(|t| t.video_id.as_deref()).collect();
+        let mut plan = SyncPlan::default();
+        let mut asked = HashSet::new();
+        for track in songs {
+            let Some(id) = track.video_id.as_deref() else { continue };
+            match self.items.get_mut(id) {
+                Some(d) => {
+                    d.playlists.insert(playlist_id.to_string());
+                }
+                None if asked.insert(id) => plan.wanted.push(track.clone()),
+                None => {}
+            }
+        }
+        for (id, d) in &mut self.items {
+            if !ids.contains(id.as_str()) && d.playlists.remove(playlist_id) && !d.manual && d.playlists.is_empty() {
+                plan.orphans.push(id.clone());
+            }
+        }
+        plan
+    }
+}
+
+// ── where a download goes ────────────────────────────────────────────────────
+
+/// A path component from a title: nothing a filesystem refuses, no trailing
+/// dot or space (which Windows drops), and not so long it hits a path limit.
+fn clean(name: &str) -> String {
+    let mapped: String = name
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .take(120)
+        .collect();
+    let trimmed = mapped.trim().trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "_".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// `dir/Artist/Album/Title [id]`, with no extension — yt-dlp adds the one it
+/// ends up writing. The id keeps two songs of the same name apart.
+#[must_use]
+pub fn target_stem(dir: &Path, track: &Track) -> Option<PathBuf> {
+    let id = track.video_id.as_deref().filter(|id| !id.is_empty())?;
+    let artist = track.artists.first().map_or("Unknown Artist", |a| a.name.as_str());
+    let album = track
+        .album
+        .as_ref()
+        .map(|a| a.name.as_str())
+        .filter(|a| !a.trim().is_empty())
+        .unwrap_or("Singles");
+    let title = track.title.as_deref().unwrap_or(id);
+    Some(
+        dir.join(clean(artist))
+            .join(clean(album))
+            .join(format!("{} [{}]", clean(title), clean(id))),
+    )
+}
+
+/// A `Cookie:` header as the Netscape cookies file yt-dlp reads.
+#[must_use]
+pub fn cookies_txt(header: &str) -> String {
+    let mut out = String::from("# Netscape HTTP Cookie File\n");
+    for part in header.split(';') {
+        let Some((name, value)) = part.trim().split_once('=') else { continue };
+        if name.is_empty() {
+            continue;
+        }
+        out.push_str(&format!(".youtube.com\tTRUE\t/\tTRUE\t0\t{name}\t{value}\n"));
+    }
+    out
+}
+
+/// The signed-in session's cookie header, from `browser.json`.
+fn session_cookie() -> Option<String> {
+    let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(browser_json_path()).ok()?).ok()?;
+    json.get("cookie")?.as_str().map(str::to_string).filter(|c| !c.is_empty())
+}
+
+fn has_ffmpeg() -> bool {
+    static FOUND: OnceLock<bool> = OnceLock::new();
+    *FOUND.get_or_init(|| {
+        let found = Command::new("ffmpeg")
+            .arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !found {
+            log::warn!("download: no ffmpeg — files are saved as served, without tags or cover");
+        }
+        found
+    })
+}
+
+// ── running yt-dlp ───────────────────────────────────────────────────────────
+
+/// Premium's 256k AAC, then the best Opus, then whatever is best.
+const PREMIUM_FORMATS: &str = "141/251/bestaudio[acodec=opus]/bestaudio";
+/// Opus is the better codec at the bitrates YouTube serves without signing in.
+const ANONYMOUS_FORMATS: &str = "251/bestaudio[acodec=opus]/140/bestaudio";
+
+/// Crops a 16:9 video thumbnail to the square a music player expects, at full quality.
+const SQUARE_COVER: &str = "ThumbnailsConvertor+ffmpeg_o:-c:v mjpeg -qmin 1 -qscale:v 1 \
+    -vf crop=\"'if(gt(ih,iw),iw,ih)':'if(gt(iw,ih),ih,iw)'\"";
+
+/// What one yt-dlp run wrote, or why it didn't.
+struct Fetched {
+    path: PathBuf,
+    format: String,
+}
+
+/// One yt-dlp run. `cookies` is the session to sign in as, or none.
+fn yt_dlp(
+    video_id: &str,
+    stem: &Path,
+    cookies: Option<&str>,
+    mut progress: impl FnMut(f32),
+) -> std::result::Result<Fetched, String> {
+    // Created 0600 in the config directory, which is 0700, and gone when this returns.
+    let jar = match cookies {
+        Some(header) => {
+            let mut file = tempfile::Builder::new()
+                .prefix("ytdlp-cookies-")
+                .suffix(".txt")
+                .tempfile_in(app_config_dir())
+                .map_err(|e| format!("cookie file: {e}"))?;
+            file.write_all(cookies_txt(header).as_bytes())
+                .map_err(|e| format!("cookie file: {e}"))?;
+            Some(file)
+        }
+        None => None,
+    };
+    // yt-dlp's output template reads `%(...)`, so a literal % in a title has to be doubled.
+    let template = format!("{}.%(ext)s", stem.to_string_lossy().replace('%', "%%"));
+    let mut cmd = Command::new("yt-dlp");
+    cmd.args([
+        "--no-playlist",
+        "--quiet",
+        "--progress",
+        "--newline",
+        "--no-simulate",
+        "--progress-template",
+        "download:ytm-progress %(progress._percent_str)s",
+        "--print",
+        "after_move:ytm-file %(filepath)s",
+        "--print",
+        "after_move:ytm-format %(format_id)s %(acodec)s %(abr)sk",
+        "-f",
+        if jar.is_some() { PREMIUM_FORMATS } else { ANONYMOUS_FORMATS },
+        "-o",
+        &template,
+    ]);
+    if has_ffmpeg() {
+        // `-x` with `best` keeps the codec and only changes the container: no re-encode.
+        cmd.args([
+            "-x",
+            "--audio-format",
+            "best",
+            "--embed-metadata",
+            "--embed-thumbnail",
+            "--convert-thumbnails",
+            "jpg",
+            "--ppa",
+            SQUARE_COVER,
+        ]);
+    }
+    if let Some(jar) = &jar {
+        cmd.arg("--cookies").arg(jar.path());
+    }
+    cmd.arg(format!("https://music.youtube.com/watch?v={video_id}"));
+
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("couldn't run yt-dlp: {e}"))?;
+    // Read on its own thread, so a chatty stderr can't fill its pipe and stall stdout.
+    let stderr = child.stderr.take().map(|mut err| {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = err.read_to_string(&mut text);
+            text
+        })
+    });
+    let (mut path, mut format) = (None, String::new());
+    if let Some(out) = child.stdout.take() {
+        for line in BufReader::new(out).lines().map_while(std::result::Result::ok) {
+            if let Some(pct) = line.strip_prefix("ytm-progress ") {
+                if let Ok(p) = pct.trim().trim_end_matches('%').parse::<f32>() {
+                    progress(p);
+                }
+            } else if let Some(file) = line.strip_prefix("ytm-file ") {
+                path = Some(PathBuf::from(file.trim()));
+            } else if let Some(f) = line.strip_prefix("ytm-format ") {
+                format = f.trim().to_string();
+            }
+        }
+    }
+    let status = child.wait().map_err(|e| format!("yt-dlp: {e}"))?;
+    let errors = stderr.and_then(|h| h.join().ok()).unwrap_or_default();
+    match path.filter(|p| p.is_file()) {
+        Some(path) if status.success() => Ok(Fetched { path, format }),
+        _ => Err(errors
+            .lines()
+            .rev()
+            .find(|l| l.contains("ERROR"))
+            .or_else(|| errors.lines().last())
+            .unwrap_or("yt-dlp wrote no file")
+            .trim()
+            .to_string()),
+    }
+}
+
+/// A download's progress, or its end.
+pub enum DownloadMsg {
+    Progress { video_id: String, percent: f32 },
+    Done { video_id: String, download: Box<Download>, reason: Reason },
+    Failed { video_id: String, title: String, error: String },
+}
+
+/// Runs downloads in the background, [`PARALLEL`] at a time.
+#[derive(Clone)]
+pub struct Downloader {
+    handle: tokio::runtime::Handle,
+    dir: PathBuf,
+    /// Still worth trying signed in: cleared for the session the first time it
+    /// gets nothing, so every later song doesn't pay for the same failure.
+    premium: Arc<AtomicBool>,
+    slots: Arc<tokio::sync::Semaphore>,
+    lyrics: Arc<LyricsService>,
+    tx: Sender<DownloadMsg>,
+}
+
+impl Downloader {
+    #[must_use]
+    pub fn new(
+        handle: tokio::runtime::Handle,
+        cfg: &crate::config::Download,
+        lyrics: Arc<LyricsService>,
+        tx: Sender<DownloadMsg>,
+    ) -> Self {
+        Self {
+            handle,
+            dir: cfg.dir.clone(),
+            premium: Arc::new(AtomicBool::new(cfg.premium)),
+            slots: Arc::new(tokio::sync::Semaphore::new(PARALLEL)),
+            lyrics,
+            tx,
+        }
+    }
+
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Queues `track`. The caller keeps one request per song in flight.
+    /// `lyrics_override` is the record the user chose for it, if any.
+    pub fn start(&self, track: Track, reason: Reason, lyrics_override: Option<u64>) {
+        let this = self.clone();
+        self.handle.spawn(async move {
+            let Ok(_slot) = this.slots.clone().acquire_owned().await else { return };
+            let video_id = track.video_id.clone().unwrap_or_default();
+            let title = track.title.clone().unwrap_or_default();
+            let fetched = {
+                let this = this.clone();
+                let track = track.clone();
+                tokio::task::spawn_blocking(move || this.fetch(&track))
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()))
+            };
+            let fetched = match fetched {
+                Ok(f) => f,
+                Err(error) => {
+                    log::warn!("download: {video_id} failed: {error}");
+                    let _ = this.tx.send(DownloadMsg::Failed { video_id, title, error });
+                    return;
+                }
+            };
+            let lyrics = this.lyrics_for(&track, lyrics_override, &fetched.path).await;
+            log::info!("download: {video_id} → {} ({})", fetched.path.display(), fetched.format);
+            let download = Download {
+                track,
+                path: fetched.path,
+                format: fetched.format,
+                lyrics,
+                manual: false,
+                playlists: BTreeSet::new(),
+            };
+            let _ = this.tx.send(DownloadMsg::Done {
+                video_id,
+                download: Box::new(download),
+                reason,
+            });
+        });
+    }
+
+    /// Signed in first while that still works, then anonymously.
+    fn fetch(&self, track: &Track) -> std::result::Result<Fetched, String> {
+        let video_id = track.video_id.as_deref().ok_or("the track has no video id")?;
+        let stem = target_stem(&self.dir, track).ok_or("the track has no video id")?;
+        if let Some(parent) = stem.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        let tx = self.tx.clone();
+        let mut last = -1.0_f32;
+        let mut report = move |p: f32| {
+            // Whole percents only: yt-dlp reports many times a second.
+            if p.floor() > last {
+                last = p.floor();
+                let _ = tx.send(DownloadMsg::Progress {
+                    video_id: video_id.to_string(),
+                    percent: p,
+                });
+            }
+        };
+        if self.premium.load(Ordering::Relaxed)
+            && let Some(cookies) = session_cookie()
+        {
+            match yt_dlp(video_id, &stem, Some(&cookies), &mut report) {
+                Ok(f) => return Ok(f),
+                Err(e) => {
+                    log::warn!("download: signed-in formats unavailable ({e}) — anonymous for the rest of this session");
+                    self.premium.store(false, Ordering::Relaxed);
+                }
+            }
+        }
+        yt_dlp(video_id, &stem, None, report)
+    }
+
+    /// The song's lyrics, saved beside it as `.lrc` too. `None` when lrclib has none.
+    async fn lyrics_for(&self, track: &Track, override_id: Option<u64>, audio: &Path) -> Option<StoredLyrics> {
+        let query = LyricsQuery::from_track(track)?;
+        let found = match self.lyrics.best_for(&query, override_id).await {
+            Ok(found) => found?,
+            Err(e) => {
+                log::warn!("download: lyrics lookup failed: {e}");
+                return None;
+            }
+        };
+        let stored = StoredLyrics::from(&found);
+        if let Some(lrc) = stored.to_lrc()
+            && let Err(e) = std::fs::write(audio.with_extension("lrc"), lrc)
+        {
+            log::warn!("download: couldn't write lyrics beside {}: {e}", audio.display());
+        }
+        Some(stored)
+    }
+}
+
+// ── offline ──────────────────────────────────────────────────────────────────
+
+/// The library as last seen online, cut down to what is downloaded, with every
+/// download listed under one more playlist at the end — songs from search or
+/// an album page belong to no playlist of the user's.
+#[must_use]
+pub fn offline_library(snapshot: Vec<(Playlist, Vec<Track>)>, downloads: &Downloads) -> Library {
+    let kept: Vec<(Playlist, Vec<Track>)> = snapshot
+        .into_iter()
+        .map(|(p, songs)| {
+            let songs: Vec<Track> = songs
+                .into_iter()
+                .filter(|t| t.video_id.as_deref().is_some_and(|id| downloads.file(id).is_some()))
+                .collect();
+            (p, songs)
+        })
+        .filter(|(_, songs)| !songs.is_empty())
+        .collect();
+    let mut all: Vec<Track> = downloads
+        .items
+        .iter()
+        .filter(|(id, _)| downloads.file(id).is_some())
+        .map(|(_, d)| d.track.clone())
+        .collect();
+    all.sort_by_cached_key(|t| (t.artist_names().to_lowercase(), t.title.clone().unwrap_or_default().to_lowercase()));
+
+    let mut playlists: Vec<Playlist> = kept.iter().map(|(p, _)| p.clone()).collect();
+    playlists.push(Playlist {
+        playlist_id: DOWNLOADS_PLAYLIST_ID.to_string(),
+        title: "Downloads".to_string(),
+        count: u32::try_from(all.len()).ok(),
+    });
+    let mut library = Library::new(playlists);
+    for (i, (_, songs)) in kept.into_iter().enumerate() {
+        library.apply_song_batch(i, Some(songs));
+    }
+    library.apply_song_batch(library.len().saturating_sub(1), Some(all));
+    library
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn track(id: &str, title: &str, artist: &str, album: Option<&str>) -> Track {
+        Track {
+            video_id: Some(id.to_string()),
+            title: Some(title.to_string()),
+            artists: vec![crate::library::Artist {
+                name: artist.to_string(),
+                id: None,
+            }],
+            album: album.map(|a| crate::library::Album {
+                name: a.to_string(),
+                id: None,
+            }),
+            duration: None,
+            duration_seconds: Some(200),
+            thumbnail: None,
+            set_video_id: None,
+        }
+    }
+
+    fn download(t: &Track, path: PathBuf) -> Download {
+        Download {
+            track: t.clone(),
+            path,
+            format: "251 opus 136k".to_string(),
+            lyrics: None,
+            manual: false,
+            playlists: BTreeSet::new(),
+        }
+    }
+
+    #[test]
+    fn a_download_is_filed_under_artist_and_album() {
+        let t = track("abc", "Song: Part 2?", "AC/DC", Some("Live ..."));
+        let stem = target_stem(Path::new("/m"), &t).unwrap();
+        assert_eq!(stem, Path::new("/m/AC_DC/Live/Song_ Part 2_ [abc]"));
+        let single = target_stem(Path::new("/m"), &track("x", "T", "A", None)).unwrap();
+        assert_eq!(single, Path::new("/m/A/Singles/T [x]"));
+    }
+
+    #[test]
+    fn nothing_a_filesystem_refuses_reaches_a_path() {
+        assert_eq!(clean("  "), "_");
+        assert_eq!(clean(".."), "_");
+        assert_eq!(clean("a\u{7}b"), "a_b");
+        assert_eq!(clean(&"x".repeat(300)).len(), 120);
+    }
+
+    #[test]
+    fn a_cookie_header_becomes_a_netscape_file() {
+        let txt = cookies_txt("SID=abc; HSID=d=e ;junk; =x");
+        let lines: Vec<&str> = txt.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[1], ".youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc");
+        // Only the first `=` splits: a value may contain one.
+        assert_eq!(lines[2], ".youtube.com\tTRUE\t/\tTRUE\t0\tHSID\td=e");
+    }
+
+    #[test]
+    fn stored_lyrics_round_trip_and_write_an_lrc() {
+        let original = TrackLyrics {
+            id: 7,
+            track_name: "T".into(),
+            artist_name: "A".into(),
+            album_name: "B".into(),
+            duration: Some(200.0),
+            timing_mismatch: false,
+            relevance: 3,
+            kind: LyricsKind::Synced(vec![
+                LyricLine { at: 1.5, text: "one".into() },
+                LyricLine { at: 61.25, text: "two".into() },
+            ]),
+        };
+        let stored = StoredLyrics::from(&original);
+        let back = stored.to_track_lyrics();
+        assert_eq!(back.id, 7);
+        assert_eq!(back.synced_lines().map(<[LyricLine]>::len), Some(2));
+        let json = serde_json::to_string(&stored).unwrap();
+        let again: StoredLyrics = serde_json::from_str(&json).unwrap();
+        assert_eq!(again.synced, stored.synced);
+        let lrc = stored.to_lrc().unwrap();
+        assert!(lrc.contains("[00:01.50]one\n"), "{lrc}");
+        assert!(lrc.contains("[01:01.25]two\n"), "{lrc}");
+        let instrumental = StoredLyrics { instrumental: true, synced: Vec::new(), ..stored };
+        assert_eq!(instrumental.to_lrc(), None);
+    }
+
+    #[test]
+    fn a_synced_playlist_asks_for_what_it_lacks_and_lets_go_of_what_it_lost() {
+        let mut d = Downloads::default();
+        let (a, b, c) = (track("a", "A", "X", None), track("b", "B", "X", None), track("c", "C", "X", None));
+        d.insert("a".into(), download(&a, "/m/a".into()), &Reason::Playlist("PL".into()));
+        d.insert("b".into(), download(&b, "/m/b".into()), &Reason::Manual);
+        d.items.get_mut("b").unwrap().playlists.insert("PL".into());
+
+        // The playlist now holds only c.
+        let plan = d.sync("PL", &[c.clone(), c]);
+        let wanted: Vec<_> = plan.wanted.iter().filter_map(|t| t.video_id.clone()).collect();
+        assert_eq!(wanted, ["c"], "asked for once");
+        // a was only there for the playlist; b was asked for by itself.
+        assert_eq!(plan.orphans, ["a"]);
+        assert!(d.items["b"].playlists.is_empty());
+    }
+
+    #[test]
+    fn a_second_reason_to_keep_a_song_adds_to_the_first() {
+        let mut d = Downloads::default();
+        let a = track("a", "A", "X", None);
+        d.insert("a".into(), download(&a, "/m/a".into()), &Reason::Playlist("P1".into()));
+        d.insert("a".into(), download(&a, "/m/a".into()), &Reason::Manual);
+        assert!(d.items["a"].manual);
+        assert!(d.items["a"].playlists.contains("P1"));
+    }
+
+    #[test]
+    fn offline_lists_only_what_is_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.opus");
+        std::fs::write(&file, b"x").unwrap();
+        let mut d = Downloads::default();
+        let (a, b) = (track("a", "A", "X", None), track("b", "B", "X", None));
+        d.insert("a".into(), download(&a, file), &Reason::Manual);
+        // Indexed, but its file has gone.
+        d.insert("b".into(), download(&b, dir.path().join("b.opus")), &Reason::Manual);
+        let pl = |id: &str| Playlist { playlist_id: id.into(), title: id.into(), count: None };
+        let lib = offline_library(vec![(pl("P1"), vec![a, b.clone()]), (pl("P2"), vec![b])], &d);
+        // P2 had nothing downloaded and is gone; Downloads comes last.
+        assert_eq!(lib.len(), 2);
+        assert_eq!(lib.songs(0).len(), 1);
+        assert_eq!(lib.playlist(1).map(|p| p.playlist_id.as_str()), Some(DOWNLOADS_PLAYLIST_ID));
+        assert_eq!(lib.songs(1).len(), 1);
+    }
+}

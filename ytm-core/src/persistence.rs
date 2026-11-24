@@ -8,7 +8,8 @@ use crate::error::Result;
 use crate::library::{Library, Track};
 use crate::player::TrackRef;
 use crate::session::{
-    history_path, lyrics_path, queue_path, settings_path, translations_path, write_private,
+    history_path, library_path, lyrics_path, queue_path, settings_path, translations_path,
+    write_private,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,19 +52,71 @@ fn default_volume() -> u8 {
     80
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
     /// Playback volume (0-100), restored on the next launch.
     #[serde(default = "default_volume")]
     pub volume: u8,
+    /// Online, a downloaded song plays from its file rather than streaming.
+    /// Offline it always does, whatever this says.
+    #[serde(default = "default_true")]
+    pub play_downloads: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             volume: default_volume(),
+            play_downloads: true,
         }
     }
+}
+
+// ── library snapshot ─────────────────────────────────────────────────────────
+
+/// The library as last seen online, for a start with no network: each of the
+/// user's playlists and its tracks.
+pub type LibrarySnapshot = Vec<(crate::library::Playlist, Vec<Track>)>;
+
+/// The user's playlists as they stand, for [`save_library`]. One that didn't
+/// load this session keeps what `previous` had for it, so a timeout doesn't
+/// cost an offline start its songs.
+#[must_use]
+pub fn library_snapshot(library: &Library, previous: Option<LibrarySnapshot>) -> LibrarySnapshot {
+    let mut before: std::collections::HashMap<String, Vec<Track>> = previous
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(p, songs)| (p.playlist_id, songs))
+        .collect();
+    library
+        .entries()
+        .iter()
+        .filter(|e| {
+            let id = e.playlist.playlist_id.as_str();
+            id != Library::SEARCH_PLAYLIST_ID && id != crate::download::DOWNLOADS_PLAYLIST_ID
+        })
+        .filter_map(|e| {
+            let songs = if e.loaded && !e.failed {
+                e.songs.clone()
+            } else {
+                before.remove(&e.playlist.playlist_id)?
+            };
+            Some((e.playlist.clone(), songs))
+        })
+        .collect()
+}
+
+pub fn save_library(snapshot: &LibrarySnapshot) -> Result<()> {
+    write_private(&library_path(), &serde_json::to_string(snapshot)?)
+}
+
+#[must_use]
+pub fn load_library() -> Option<LibrarySnapshot> {
+    serde_json::from_str(&std::fs::read_to_string(library_path()).ok()?).ok()
 }
 
 pub fn save_settings(settings: &Settings) -> Result<()> {
@@ -713,6 +766,39 @@ mod tests {
             panic!("ready once the playlist arrived");
         };
         assert_eq!(queue.len(), 2);
+    }
+
+    #[test]
+    fn the_snapshot_keeps_a_playlist_that_failed_to_load_this_time() {
+        let pl = |id: &str| Playlist {
+            playlist_id: id.to_string(),
+            title: id.to_string(),
+            count: None,
+        };
+        let mut lib = Library::new(vec![pl("PL1"), pl("PL2")]);
+        lib.apply_song_batch(0, Some(vec![track("new")]));
+        lib.apply_song_batch(1, None);
+        lib.place_search_result(track("searched"));
+        let before = vec![(pl("PL2"), vec![track("kept")]), (pl("PL1"), vec![track("old")])];
+        let snap = library_snapshot(&lib, Some(before));
+        let ids: Vec<(String, Vec<String>)> = snap
+            .iter()
+            .map(|(p, songs)| {
+                (
+                    p.playlist_id.clone(),
+                    songs.iter().filter_map(|t| t.video_id.clone()).collect(),
+                )
+            })
+            .collect();
+        // PL1 loaded, so it is what it is now; PL2 failed and keeps last time's;
+        // the search playlist isn't the user's and is left out.
+        assert_eq!(
+            ids,
+            [
+                ("PL1".to_string(), vec!["new".to_string()]),
+                ("PL2".to_string(), vec!["kept".to_string()])
+            ]
+        );
     }
 
     #[test]

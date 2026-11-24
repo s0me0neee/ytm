@@ -63,6 +63,7 @@
 pub mod browse;
 pub mod config;
 pub mod cover;
+pub mod download;
 pub mod error;
 pub mod library;
 pub mod lyrics;
@@ -83,7 +84,7 @@ pub use library::{Album, Artist, Library, Playlist, PlaylistEntry, Track};
 pub use lyrics::{LyricsKind, LyricsMsg, LyricsQuery, LyricsService, TrackLyrics};
 pub use media::{Host, MediaCmd, MediaControls, NowPlaying, PlayState, TrackInfo};
 pub use playback::AudioState;
-pub use player::{AppendOutcome, PlayMode, Player, RemoveOutcome, TrackRef};
+pub use player::{AppendOutcome, PlayMode, Player, RemoveOutcome, Source, TrackRef};
 pub use radio::{RadioMsg, Station};
 pub use search::{ResultKind, SearchMsg, SearchResult};
 pub use session::{Browser, Reauth, Session};

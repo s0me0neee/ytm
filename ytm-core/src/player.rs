@@ -147,6 +147,33 @@ pub struct Player {
     /// derives something from the queue — the filtered view, say — can tell
     /// whether its answer still holds without walking the queue to find out.
     revision: u64,
+    /// Downloaded songs' files, by video id.
+    local: std::collections::HashMap<String, std::path::PathBuf>,
+    /// Online, play a downloaded song from its file rather than stream it.
+    play_downloads: bool,
+    /// No network this session: a download is the only way to play anything.
+    offline: bool,
+}
+
+/// Where a song plays from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    File(std::path::PathBuf),
+    /// Streamed, with the file to fall back on if the stream can't be had.
+    Stream(Option<std::path::PathBuf>),
+    /// Offline with nothing downloaded: not playable.
+    Unavailable,
+}
+
+/// The choice [`Player`] makes for each song, apart so it can be tested without mpv.
+#[must_use]
+pub fn source(file: Option<&std::path::Path>, play_downloads: bool, offline: bool) -> Source {
+    match file {
+        Some(f) if offline || play_downloads => Source::File(f.to_path_buf()),
+        Some(f) => Source::Stream(Some(f.to_path_buf())),
+        None if offline => Source::Unavailable,
+        None => Source::Stream(None),
+    }
 }
 
 impl Player {
@@ -170,7 +197,54 @@ impl Player {
             muted: false,
             pre_mute_vol: 80,
             revision: 0,
+            local: std::collections::HashMap::new(),
+            play_downloads: true,
+            offline: false,
         }
+    }
+
+    // ── downloads ────────────────────────────────────────────────────────────
+
+    /// Every downloaded song's file, replacing what was known.
+    pub fn set_downloads(&mut self, files: std::collections::HashMap<String, std::path::PathBuf>) {
+        self.local = files;
+    }
+
+    /// One song downloaded, or (`None`) its download deleted.
+    pub fn set_download(&mut self, video_id: &str, file: Option<std::path::PathBuf>) {
+        match file {
+            Some(f) => {
+                self.local.insert(video_id.to_string(), f);
+            }
+            None => {
+                self.local.remove(video_id);
+            }
+        }
+    }
+
+    pub const fn set_play_downloads(&mut self, on: bool) {
+        self.play_downloads = on;
+    }
+
+    #[must_use]
+    pub const fn play_downloads(&self) -> bool {
+        self.play_downloads
+    }
+
+    pub const fn set_offline(&mut self, offline: bool) {
+        self.offline = offline;
+    }
+
+    #[must_use]
+    pub const fn is_offline(&self) -> bool {
+        self.offline
+    }
+
+    /// Where `video_id` would play from now.
+    #[must_use]
+    pub fn source_of(&self, video_id: &str) -> Source {
+        let file = self.local.get(video_id).filter(|f| f.is_file());
+        source(file.map(std::path::PathBuf::as_path), self.play_downloads, self.offline)
     }
 
     // ── accessors ────────────────────────────────────────────────────────────
@@ -233,7 +307,8 @@ impl Player {
 
     /// Warm the CDN URL cache for `video_id` ahead of an expected `play`/`resume`.
     pub fn prefetch(&self, video_id: &str) {
-        if !video_id.is_empty() {
+        // A file needs no URL, and offline there is nothing to resolve one with.
+        if !video_id.is_empty() && matches!(self.source_of(video_id), Source::Stream(_)) {
             self.audio.send(Cmd::Prefetch(video_id.to_string()));
         }
     }
@@ -812,7 +887,16 @@ impl Player {
                 // state again within microseconds and the audio thread will
                 // not have woken. See [`AudioEngine::begin_track`].
                 self.audio.begin_track(&id);
-                self.audio.send(Cmd::Play(id));
+                match self.source_of(&id) {
+                    Source::File(f) => self.audio.send(Cmd::PlayFile(id, f)),
+                    Source::Stream(fallback) => self.audio.send(Cmd::Play(id, fallback)),
+                    // Reached by skipping onto a song that isn't downloaded;
+                    // the frontends list none offline, so this is a safety net.
+                    Source::Unavailable => {
+                        log::warn!("do_play: offline and {id} isn't downloaded — not played");
+                        self.audio.set_error("Not downloaded — unavailable offline".to_string());
+                    }
+                }
                 self.audio.send(Cmd::Volume(self.volume));
             }
             _ => log::warn!("do_play: videoId missing — no Play sent"),
@@ -898,6 +982,22 @@ fn upcoming_range(len: usize, pos: Option<usize>, n: usize) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_download_plays_from_disk_unless_streaming_was_chosen() {
+        let f = std::path::Path::new("/m/a.opus");
+        assert_eq!(source(Some(f), true, false), Source::File(f.to_path_buf()));
+        // Streaming by choice keeps the file to fall back on.
+        assert_eq!(source(Some(f), false, false), Source::Stream(Some(f.to_path_buf())));
+        assert_eq!(source(None, true, false), Source::Stream(None));
+    }
+
+    #[test]
+    fn offline_only_a_download_plays_whatever_was_chosen() {
+        let f = std::path::Path::new("/m/a.opus");
+        assert_eq!(source(Some(f), false, true), Source::File(f.to_path_buf()));
+        assert_eq!(source(None, true, true), Source::Unavailable);
+    }
 
     #[test]
     fn remaining_counts_what_is_left_after_the_playing_entry() {

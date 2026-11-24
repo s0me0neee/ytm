@@ -134,6 +134,12 @@ pub fn translations_path() -> PathBuf {
 pub fn history_path() -> PathBuf {
     app_config_dir().join("history.json")
 }
+pub fn downloads_path() -> PathBuf {
+    app_config_dir().join("downloads.json")
+}
+pub fn library_path() -> PathBuf {
+    app_config_dir().join("library.json")
+}
 pub fn config_toml_path() -> PathBuf {
     app_config_dir().join("config.toml")
 }

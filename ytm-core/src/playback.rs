@@ -19,7 +19,10 @@ use crate::shutdown::is_shutdown_requested;
 
 #[allow(dead_code)]
 pub enum Cmd {
-    Play(String),     // video_id
+    /// Stream `video_id`; the file, if any, is played instead should the stream fail to resolve.
+    Play(String, Option<std::path::PathBuf>),
+    /// Play `video_id` from its downloaded file, with no network at all.
+    PlayFile(String, std::path::PathBuf),
     Prefetch(String), // pre-resolve CDN URL before the user presses play
     Pause,
     Resume,
@@ -211,6 +214,13 @@ impl AudioEngine {
         s.loading = true;
         s.song_ended = false;
         s.error = None;
+    }
+
+    /// Shows `message` as the track's error, as a failed load would.
+    pub fn set_error(&self, message: String) {
+        let mut s = self.lock_state();
+        s.loading = false;
+        s.error = Some(message);
     }
 
     /// Atomically reads and clears `song_ended`. `true` only once per natural
@@ -414,6 +424,18 @@ fn lock_state(state: &Mutex<AudioState>) -> std::sync::MutexGuard<'_, AudioState
     state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The state of a track just asked for, before mpv has said anything about it.
+fn begin(state: &Mutex<AudioState>, id: &str) {
+    let mut s = lock_state(state);
+    s.track = Some(id.to_string());
+    s.loading = true;
+    s.paused = false;
+    s.elapsed = 0.0;
+    s.total = 0.0;
+    s.error = None;
+    s.song_ended = false;
 }
 
 /// Set an mpv property, logging (but not propagating) any error.
@@ -690,6 +712,8 @@ fn run(
     let mut url_cache = UrlCache::default();
     let mut fetching: HashSet<String> = HashSet::new();
     let mut pending_resolve: Option<String> = None;
+    // The downloaded copy of the song `pending_resolve` names, for when the stream can't be had.
+    let mut pending_fallback: Option<std::path::PathBuf> = None;
     // Track of the song mpv is loading, so a load failure can be retried once.
     let mut current_id: Option<String> = None;
     // A command taken by the wait at the foot of the loop, waiting for the
@@ -726,9 +750,15 @@ fn run(
                 }
                 None => {
                     if pending_resolve.as_deref() == Some(id.as_str()) {
-                        // Fall back to mpv's own ytdl_hook so playback still works.
-                        log::warn!("[audio] resolve failed for {id} — falling back to ytdl_hook");
-                        load_url(&mpv, &format!("https://music.youtube.com/watch?v={id}"));
+                        if let Some(file) = pending_fallback.take() {
+                            // No stream — the network is down, most likely — but the song is on disk.
+                            log::warn!("[audio] resolve failed for {id} — playing the download instead");
+                            load_url(&mpv, &file.to_string_lossy());
+                        } else {
+                            // Fall back to mpv's own ytdl_hook so playback still works.
+                            log::warn!("[audio] resolve failed for {id} — falling back to ytdl_hook");
+                            load_url(&mpv, &format!("https://music.youtube.com/watch?v={id}"));
+                        }
                         pending_resolve = None;
                     } else {
                         log::warn!("[audio] prefetch resolve failed for {id}");
@@ -752,20 +782,22 @@ fn run(
                     break;
                 }
                 Ok(cmd) => match cmd {
-                    Cmd::Play(id) => {
+                    Cmd::PlayFile(id, file) => {
                         pending_resolve = None;
+                        pending_fallback = None;
                         current_id = Some(id.clone());
                         load_retried = false;
-                        {
-                            let mut s = lock_state(&state);
-                            s.track = Some(id.clone());
-                            s.loading = true;
-                            s.paused = false;
-                            s.elapsed = 0.0;
-                            s.total = 0.0;
-                            s.error = None;
-                            s.song_ended = false;
-                        }
+                        begin(&state, &id);
+                        log::info!("[audio] Play {id}: from the download");
+                        load_url(&mpv, &file.to_string_lossy());
+                    }
+
+                    Cmd::Play(id, fallback) => {
+                        pending_resolve = None;
+                        pending_fallback = fallback;
+                        current_id = Some(id.clone());
+                        load_retried = false;
+                        begin(&state, &id);
 
                         if let Some(cached) = url_cache.get(&id) {
                             log::info!("[audio] Play {id}: cache HIT — instant CDN URL");

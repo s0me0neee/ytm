@@ -116,6 +116,7 @@ const KNOWN: &[(&str, &[&str])] = &[
     ("ui", &["covers"]),
     ("auth", &["auto-reauth", "cookie-browser"]),
     ("audio", &["limiter", "headroom-db"]),
+    ("download", &["dir", "premium"]),
 ];
 
 #[derive(Debug, Clone, Default)]
@@ -124,6 +125,46 @@ pub struct Config {
     pub ui: Ui,
     pub auth: Auth,
     pub audio: Audio,
+    pub download: Download,
+}
+
+/// Where downloads go, and whether to try the signed-in formats first.
+#[derive(Debug, Clone)]
+pub struct Download {
+    /// `~` is expanded. Defaults to a folder in the OS's own music directory.
+    pub dir: std::path::PathBuf,
+    /// Ask yt-dlp for the Premium 256 kbps AAC with the session's cookies
+    /// before the anonymous Opus. Falls back by itself when that gets nothing.
+    pub premium: bool,
+}
+
+impl Default for Download {
+    fn default() -> Self {
+        Self {
+            dir: default_download_dir(),
+            premium: true,
+        }
+    }
+}
+
+/// `YT Music` in the music folder: `~/Music` on macOS and Windows, the XDG
+/// music directory on Linux, `~/Music` wherever the OS names none.
+fn default_download_dir() -> std::path::PathBuf {
+    dirs::audio_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join("Music")))
+        .unwrap_or_else(|| std::path::PathBuf::from("Music"))
+        .join("YT Music")
+}
+
+/// `~/x` and `~` as the home directory, since `dir` is hand-written.
+fn expand_home(path: &str) -> std::path::PathBuf {
+    let home = dirs::home_dir();
+    match (path.strip_prefix('~'), home) {
+        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
+            home.join(rest.trim_start_matches(['/', '\\']))
+        }
+        _ => std::path::PathBuf::from(path),
+    }
 }
 
 /// What the engine does to the signal between the decoder and the sound card.
@@ -388,6 +429,7 @@ impl Config {
         let ui = table.get("ui").and_then(toml::Value::as_table);
         let auth = table.get("auth").and_then(toml::Value::as_table);
         let audio = table.get("audio").and_then(toml::Value::as_table);
+        let download = table.get("download").and_then(toml::Value::as_table);
         let d = Self::default();
         Self {
             lyrics: Lyrics {
@@ -411,6 +453,13 @@ impl Config {
                 // serde would reject the integer and take the whole file
                 // down to defaults over the missing `.0`.
                 headroom_db: field(audio, "headroom-db", Seconds(d.audio.headroom_db)).0,
+            },
+            download: Download {
+                dir: Some(field(download, "dir", String::new()))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .map_or(d.download.dir, |s| expand_home(&s)),
+                premium: field(download, "premium", d.download.premium),
             },
         }
     }
@@ -1143,5 +1192,31 @@ auto-reauth = true
         assert_eq!(c.lyrics.ai_key_env, "YTM_SPACED_KEY");
         assert_eq!(c.lyrics.translate_to, "zh");
         assert!(c.lyrics.ai_available());
+    }
+
+    // ── download ──────────────────────────────────────────────────────────
+
+    #[test]
+    fn downloads_default_to_a_folder_in_the_music_directory() {
+        let c = parse("");
+        assert_eq!(c.download.dir.file_name().unwrap(), "YT Music");
+        assert!(c.download.premium);
+    }
+
+    #[test]
+    fn a_download_dir_starting_with_a_tilde_is_under_home() {
+        let home = dirs::home_dir().unwrap();
+        let c = parse("[download]\ndir = \"~/Songs/ytm\"\n");
+        assert_eq!(c.download.dir, home.join("Songs/ytm"));
+        let c = parse("[download]\ndir = \"/srv/music\"\n");
+        assert_eq!(c.download.dir, std::path::PathBuf::from("/srv/music"));
+        // Blank is the default, not the current directory.
+        assert_eq!(parse("[download]\ndir = \"  \"\n").download.dir, parse("").download.dir);
+    }
+
+    #[test]
+    fn download_keys_are_known() {
+        let table = "[download]\ndir = \"x\"\npremium = false\n".parse::<toml::Table>().unwrap();
+        assert_eq!(unknown(&table), Vec::<String>::new());
     }
 }
