@@ -216,7 +216,8 @@ First-run setup goes the same way: the prompts finish and the TUI opens, rather 
 with an instruction to start the app again. It counts as that one renewal, since cookies
 seconds old are not a session worth fetching afresh.
 Config lives in `~/.config/yt-music-tui/` (`browser.json`, `queue.json`, `settings.json`,
-`lyrics.json`, `translations.json`, `history.json`, `config.toml`, `app.log`). Everything but `config.toml`
+`lyrics.json`, `translations.json`, `history.json`, `downloads.json`, `library.json`,
+`config.toml`, `app.log`, and `premium/` once Premium audio is set up). Everything but `config.toml`
 is written by the app; `config.toml` is the hand-edited one, read once at startup by
 `config.rs`. The directory is `0700` and the files in it `0600`, re-applied by
 `ensure_config_dir` on every startup rather than only at creation — `browser.json` holds the
@@ -298,6 +299,14 @@ tools/           not a member and not shipped — see `macos-check` above
   microseconds, so for that window every figure in it belonged to the track playing a moment
   ago. `total` is the one that did damage: a plausible length for the wrong song, and lyrics
   are ranked mostly on which record's length is closest. See `measured_duration` in `app.rs`.
+
+  A downloaded song never touches yt-dlp: `Cmd::PlayFile` hands mpv the path. A streamed one
+  can carry its file as a fallback (`Cmd::Play`'s second field), loaded instead of mpv's
+  ytdl_hook when the resolve fails — which is what the network dropping mid-session looks
+  like. `player::source` is the choice between them, apart from the player so it tests
+  without mpv: a file plays from disk when `play_downloads` is on or the session is offline,
+  streams with the file as fallback otherwise, and offline with no file is `Unavailable`.
+  `Player::prefetch` skips anything that won't stream.
 - **`player.rs`** — `Player`: queue, play modes, volume/mute, song-end advance. Leaving
   Shuffle restores the order the queue had before it (`unshuffled` + `reorder_to`), rather
   than sorting: a queue built by hand with `a` has an order the user chose, and across
@@ -586,6 +595,44 @@ tools/           not a member and not shipped — see `macos-check` above
   same host, and a client apiece was a TLS handshake apiece. `fetch` is `decode` over
   `fetch_bytes`, split apart because the macOS media backend needs the raw JPEG and should
   get it through the same client and the same ceiling as the terminal's own covers.
+- **`download.rs`** — downloads for offline play. yt-dlp writes each song **as served, never
+  re-encoded** (`-x --audio-format best` only changes the container), tagged and given a
+  square cover by ffmpeg where it is installed, into `[download] dir` (default `YT Music` in
+  the OS's music folder) as `Artist/Album/Title [id].ext` — the id keeps two songs of one name
+  apart, and `clean` keeps every component legal on every filesystem. Format order is
+  `141/251/…` signed in (Premium's 256 kbps AAC, which also plays in Apple's players where
+  Premium's Opus 774 would not) and `251/…` anonymously. Signed in means a `--cookies` file
+  written from `browser.json` (`cookies_txt`, a 0600 temp in the config dir, gone when the run
+  ends); the first signed-in failure clears `premium` for the session, so a broken setup costs
+  one attempt, not one per song. Two run at once (`PARALLEL`), progress parsed off yt-dlp's
+  own `--progress-template`. Lyrics are fetched after the file and written beside it as
+  `.lrc` for other players, then handed back in `DownloadMsg::Done` for the frontend to keep —
+  see `lyrics.json` below; `downloads.json` holds no lyrics of its own.
+  `Downloads` is the index: each song's file and format, and *why* it is kept — `manual`, or
+  the synced playlists holding it. `sync` brings it in line with a synced playlist's tracks
+  as just fetched: what to download, and **orphans**, songs kept only for playlists that have
+  since dropped them, which are offered for deletion rather than deleted. `contains` is the
+  index alone (cheap enough per row per frame); `file` also checks the disk. `remove` deletes
+  the file, its `.lrc` and the folders they leave empty. `offline_library` is what an offline
+  start shows: the `library.json` snapshot cut down to downloaded tracks, playlists left empty
+  dropped, and a synthetic `Downloads` playlist (`__downloads__`) holding every download, since
+  songs from search or an album page belong to no playlist of the user's.
+- **`premium.rs`** — what Premium's 256 kbps needs and yt-dlp can't do alone. Signed in,
+  YouTube serves those formats only with a **PO token**; bgutil's provider makes them — a
+  yt-dlp plugin plus a token script run by node or deno. `install` puts both in `premium/` in
+  the config dir, **pinned and checked**: the plugin zip against its sha256, the script cloned
+  at the release's commit and built with the user's own runtime (`npm ci` + `tsc`, or `deno
+  install`). Each yt-dlp run is then pointed at them (`yt_dlp_args`: `--plugin-dirs`,
+  `server_home`), so the user's own yt-dlp setup is never touched. `npm ci` runs third-party
+  install scripts, which is why `install` only ever runs on a deliberate second press (`S` in
+  the TUI). `Status::check` names what's missing: yt-dlp older than `MIN_YT_DLP` (2026.11.23,
+  the first whose challenge solver handles YouTube's November 2026 player — before it, signed
+  in finds no audio at all), no deno or node, or the provider not installed. Measured working:
+  format 141, AAC at 256 kbps, square cover and tags, about 7s a song.
+- **`ytdlp.rs`** — which yt-dlp runs: the **newest** on `PATH`, not the first. Homebrew lagged
+  at 2026.10.26 while 2026.11.23 fixed the solver, and `~/.local/bin` (uv, pipx) sorts after
+  `/opt/homebrew/bin`, so `PATH` order alone left the app on a release that couldn't play.
+  Playback, mpv's ytdl_hook, downloads and `premium::Status` all ask it.
 - **`persistence.rs`** — all through `write_private` (above), since these are written on the
   way out, when an interrupted write is most likely. `queue.json`, `settings.json` (volume), `lyrics.json` (manual lyric
   choices, keyed by video ID), `translations.json` (**AI** translations, keyed by lrclib
@@ -600,6 +647,18 @@ tools/           not a member and not shipped — see `macos-check` above
   files those back with `place_search_result`, which is why it takes the library mutably;
   it does so only once the outcome is `Ready`, so a queue still waiting on a playlist files
   nothing. An older `queue.json` has no `track` and its search entries still drop, as before.
+
+  `lyrics.json` is more than the manual choices now: `matched` (a downloaded song's lrclib
+  record) and `records` (that record's lyrics, as `lyrics::StoredLyrics` — `TrackLyrics`
+  itself isn't serialisable, its lines being `lrclib`'s type). Keyed by record id, as
+  `translations.json` is, so offline a downloaded song shows its words **and** any AI
+  translation bought for them. Only downloads are kept, or the file would grow with every
+  song played. `keep` replaces a song's record when another is shown for it, `forget` drops
+  it with the download, and a record two songs share outlives one of them.
+  `library.json` is the snapshot an offline start reads, written on exit by an online session
+  (`library_snapshot`); a playlist that failed to load this time keeps last time's copy rather
+  than vanishing from it. `settings.json` gained `play_downloads`, the online choice between a
+  download and the stream.
 
   `translations.json` holds **one translation per lrclib record**, and the rules around it
   are all consequences of that. *Only the AI ones are in it*: the free endpoint costs
@@ -674,6 +733,8 @@ tools/           not a member and not shipped — see `macos-check` above
   scale — and the sign flip is clamped *after* it rather than beside it, since `40` is both
   wrongly signed and out of range and a chain that fixed only the first left −40 dB standing,
   which `alimiter` rejects outright and so leaves no limiter at all.
+  `download.dir` (`~` expanded; blank means the default) and `download.premium` (try the
+  signed-in formats first) configure `download.rs`.
   `remember_cookie_browser` writes back through `toml_edit`, so the user's comments and
   formatting survive — this is the one file the app both reads and writes.
 
@@ -814,6 +875,31 @@ tools/           not a member and not shipped — see `macos-check` above
     type an `h` — but once there are results to move through, `h`/`l` are the ordinary panel
     keys and focus returns to the playlists, exactly as in lyrics mode. Running a query moves
     focus to the results, or a search started from the playlists panel would land there.
+  - **Downloads** live in `app/downloads.rs`, a second `impl App` in a child module, so they
+    reach `App`'s fields without `app.rs` growing further. `w` downloads the selected song (the
+    same `selected_track` rule as `P` and `R`), or on the playlists panel the whole playlist
+    once; `W` keeps a playlist synced, or in a result list downloads the row's section — a
+    whole album; `X` pressed twice deletes the selected download, or on the playlists panel
+    the orphans a sync left (else that playlist's downloads); `O` switches between playing
+    downloads from disk and streaming them; `S` checks Premium audio and, when the provider is
+    all that's missing, installs it on a second press — the one consent it asks for, since it
+    runs npm or deno install. A synced playlist is synced again every time it is fetched
+    (`sync_playlist`, from `drain_song_channel`). Downloaded rows read `↓ 3:45` and rows in
+    flight their percentage, in the duration column; a synced playlist's name gets a `↓`; the
+    player bar says how many are left and `disk` when the song playing is a file. Search and
+    page rows can't call into `App` from `render_item_list`, a free fn holding the list
+    mutably, so `item_marks` works their marks out first. A lyrics record shown online for a
+    downloaded song is kept in `lyrics.json` (from `remember_lyrics`, which every result passes
+    through), so offline shows what was last seen online.
+    **Offline** is decided in `main.rs`: `get_playlists` failing with anything but an expired
+    session, *and* something downloaded, starts the app on `offline_library` instead of
+    quitting. The playlists header says `offline`; search, radio, pages, likes, adds, removes,
+    the lyrics picker and refetches each say they need a connection (`offline_refuses`);
+    lyrics come from `lyrics.json` (`offline_lyrics`). Two things are **not written** offline,
+    since each would lose data: `library.json` (the loaded library is only its downloaded
+    part) and `queue.json` (a restored queue offline is only its downloaded entries — saving it
+    turned a 196-song queue into one song, caught in testing). Simulate it with
+    `HTTPS_PROXY=http://127.0.0.1:9 ytm`, which leaves mpv playing files untouched.
   - **Now playing card**: in lyrics mode the *playlists* column is given over to the playing
     track — cover centred, then title (Green, since green is what this app means by playing),
     artist, album, a short rule and the length. You are reading rather than browsing at that
@@ -1143,6 +1229,11 @@ Lyrics mode off ⇒ unchanged 200 ms, so there is no idle cost.
 | `P` | Add the selected song (or the playing one in lyrics mode or the playlists panel) to one of your playlists, or to a new one |
 | `g` / `G` | Open the selected song's album / artist page (`Esc` goes back) |
 | `Tab` / `Shift+Tab` | (in search results or an artist page) Next / previous section |
+| `w` | Download the selected song; on the playlists panel, the whole playlist once |
+| `W` | Keep the highlighted playlist synced (or stop); in search or a page, download the whole section — an album |
+| `X` | Delete the selected song's download (twice); on the playlists panel, downloads a synced playlist dropped, else that playlist's |
+| `O` | Play downloaded songs from disk, or stream them (remembered) |
+| `S` | Premium audio: say what's missing; a second press installs the token provider |
 | `s` | Search YouTube Music (suggestions while typing, `↑`/`↓` to pick one; `↵` play or open, `a` queue, `P` add to a playlist, `/` edit query) |
 | `y` | Toggle lyrics panel |
 | `c` | (in lyrics mode) Choose a different lrclib record |

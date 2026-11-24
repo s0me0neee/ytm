@@ -17,6 +17,7 @@ use ratatui::{
 use throbber_widgets_tui::{Throbber, ThrobberState};
 
 use ytm_core::browse::{self, AlbumPage, Card, CardKind, Page, PageMsg};
+use ytm_core::download::{DownloadMsg, Downloader, Downloads};
 use ytm_core::library::{LibraryFetcher, SongBatch, moved_indices};
 use ytm_core::lyrics::{self, LyricsMsg, LyricsQuery, LyricsService, TrackLyrics};
 use ytm_core::persistence::{self, LyricsOverrides, QueueState, RestoreOutcome};
@@ -28,6 +29,8 @@ use ytm_core::{
 };
 
 use crate::kitty;
+
+mod downloads;
 
 // ── theme ────────────────────────────────────────────────────────────────────
 
@@ -1317,6 +1320,7 @@ struct Detail {
 
 /// Draws a result list, with its detail column where there is one, and answers
 /// where the cover should be drawn.
+#[allow(clippy::too_many_arguments)] // a free fn, so it can't reach `App` for these itself
 fn render_item_list(
     frame: &mut Frame,
     body: Rect,
@@ -1325,6 +1329,7 @@ fn render_item_list(
     playing: Option<&str>,
     detail: Option<Detail>,
     show_album: bool,
+    marks: &std::collections::HashMap<String, String>,
 ) -> Option<(String, Rect)> {
     // A detail column only where there is room — below this the list is
     // worth more than the picture.
@@ -1418,10 +1423,15 @@ fn render_item_list(
                 Row::new(vec![
                     Cell::from(Line::styled(marker, marker_style)),
                     Cell::from(Line::from(spans)),
-                    Cell::from(
-                        Line::styled(track_duration(track).unwrap_or_default(), theme::DIM)
-                            .right_aligned(),
-                    ),
+                    Cell::from({
+                        let duration = track_duration(track).unwrap_or_default();
+                        let text = match track.video_id.as_deref().and_then(|id| marks.get(id)) {
+                            Some(mark) if mark == "↓" => format!("↓ {duration}"),
+                            Some(progress) => progress.clone(),
+                            None => duration,
+                        };
+                        Line::styled(text, theme::DIM).right_aligned()
+                    }),
                 ])
             }
             Item::Card(card) => {
@@ -1621,9 +1631,29 @@ pub struct App {
     /// Set while rendering, acted on afterwards — see [`Self::draw_cover`].
     /// Search and lyrics never both own a panel, so one slot is enough.
     cover_target: Option<(String, Rect)>,
+    // downloads
+    /// `downloads.json`: what is on disk, and which playlists are kept synced.
+    downloads: Downloads,
+    downloader: Downloader,
+    download_rx: std::sync::mpsc::Receiver<DownloadMsg>,
+    /// In flight: video id → (title, percent).
+    downloading: std::collections::HashMap<String, (String, f32)>,
+    /// Finished and failed since the last time nothing was downloading.
+    download_batch: (usize, usize),
+    /// Downloads whose synced playlists dropped them, offered to `X`.
+    orphans: Vec<String>,
+    /// The first `X`, which a second within the toast's lifetime confirms.
+    pending_delete: Option<(downloads::DeleteTarget, Instant)>,
+    /// Started with no network: only downloads play, and nothing is fetched.
+    offline: bool,
+    /// The Premium check or install running in the background.
+    premium_rx: Option<std::sync::mpsc::Receiver<downloads::PremiumMsg>>,
+    /// When the check last offered to install — the window `S` confirms in.
+    premium_confirm: Option<Instant>,
 }
 
 impl App {
+    #[allow(clippy::too_many_arguments)] // one per thing `main` built
     pub fn new(
         library: Library,
         saved_queue: Option<QueueState>,
@@ -1632,14 +1662,28 @@ impl App {
         rt: tokio::runtime::Handle,
         config: ytm_core::Config,
         auto_reauth: bool,
+        offline: bool,
     ) -> Self {
         let yt = fetcher.client();
         let n = library.len();
         let selected = (n > 0).then_some(0);
 
         // Restore the volume saved on the previous exit.
+        let settings = persistence::load_settings();
         let mut player = Player::new(rt.clone(), config.audio);
-        player.set_volume(persistence::load_settings().volume);
+        player.set_volume(settings.volume);
+        let downloads = Downloads::load();
+        player.set_downloads(downloads.files());
+        player.set_play_downloads(settings.play_downloads);
+        player.set_offline(offline);
+        let lyrics_svc = std::sync::Arc::new(LyricsService::new());
+        let (download_tx, download_rx) = std::sync::mpsc::channel();
+        let downloader = Downloader::new(
+            rt.clone(),
+            &config.download,
+            std::sync::Arc::clone(&lyrics_svc),
+            download_tx,
+        );
 
         let (lyrics_tx, lyrics_rx) = std::sync::mpsc::channel();
         let (translate_tx, translate_rx) = std::sync::mpsc::channel();
@@ -1690,7 +1734,7 @@ impl App {
             songs_area: Rect::default(),
             lyrics_mode: false,
             lyrics_handle: rt,
-            lyrics_svc: std::sync::Arc::new(LyricsService::new()),
+            lyrics_svc,
             lyrics_tx,
             lyrics_rx,
             lyrics_cache: std::collections::HashMap::new(),
@@ -1731,6 +1775,16 @@ impl App {
             canvas: kitty::Canvas::default(),
             covers_enabled,
             cover_target: None,
+            downloads,
+            downloader,
+            download_rx,
+            downloading: std::collections::HashMap::new(),
+            download_batch: (0, 0),
+            orphans: Vec::new(),
+            pending_delete: None,
+            offline,
+            premium_rx: None,
+            premium_confirm: None,
         }
     }
 
@@ -1789,6 +1843,9 @@ impl App {
     /// a page it goes back to the query line instead, since the search under
     /// the page is not what is on screen.
     fn toggle_search(&mut self) {
+        if self.search.is_none() && self.offline_refuses("search") {
+            return;
+        }
         if !self.pages.is_empty() {
             self.pages.clear();
             self.active_panel = Panel::Songs;
@@ -1943,6 +2000,9 @@ impl App {
 
     /// `P` — opens the "add to" popup for the selected song.
     fn open_add_picker(&mut self) {
+        if self.offline_refuses("adding to a playlist") {
+            return;
+        }
         let Some((video_id, title)) = self.selected_song() else {
             self.notify("No song selected");
             return;
@@ -2094,6 +2154,9 @@ impl App {
 
     /// Opens an album or artist page over the right column.
     fn open_page(&mut self, kind: CardKind, id: String, title: String) {
+        if self.offline_refuses("opening a page") {
+            return;
+        }
         if self.pages.last().is_some_and(|p| p.id == id) {
             self.active_panel = Panel::Songs;
             return;
@@ -2212,6 +2275,9 @@ impl App {
             KeyCode::Char('R') => self.start_radio(),
             KeyCode::Char('g') => self.go_to(CardKind::Album),
             KeyCode::Char('G') => self.go_to(CardKind::Artist),
+            KeyCode::Char('w') => self.download_selected(),
+            KeyCode::Char('W') => self.download_list(),
+            KeyCode::Char('X') => self.delete_download(),
             KeyCode::Char('L') => self.like_playing(),
             KeyCode::Char('r') if on_page => self.retry_page(),
             KeyCode::Char('j') | KeyCode::Down => {
@@ -2603,6 +2669,9 @@ impl App {
     /// `r` on a playlist whose fetch failed. The result comes back on the same
     /// channel as the first attempt's, so nothing else needs to change.
     fn retry_playlist(&mut self) {
+        if self.offline_refuses("fetching a playlist") {
+            return;
+        }
         let Some(pl) = self.list_state.selected() else {
             return;
         };
@@ -2694,6 +2763,7 @@ impl App {
 
             self.library.apply_song_batch(idx, songs);
             self.follow_tracks(idx, &before, playing);
+            self.sync_playlist(idx);
             arrived = true;
         }
         // The queue filter matches on track titles, which a batch can turn
@@ -2747,6 +2817,9 @@ impl App {
     /// would reach — and an evicted entry costs a re-fetch the next time that
     /// track comes round, not a wrong answer.
     fn remember_lyrics(&mut self, video_id: String, entry: LyricsEntry) {
+        if let LyricsEntry::Ready(found) = &entry {
+            self.keep_lyrics_if_downloaded(&video_id, found);
+        }
         self.lyrics_order.retain(|id| id != &video_id);
         while self.lyrics_order.len() >= MAX_LYRICS {
             let oldest = self.lyrics_order.remove(0);
@@ -2766,6 +2839,9 @@ impl App {
             self.lyrics_cache.entry(video_id.to_string()),
             Entry::Occupied(_)
         ) {
+            return;
+        }
+        if self.offline_lyrics(video_id) {
             return;
         }
         let Some((pl, song)) = self.player.playing() else {
@@ -3391,11 +3467,15 @@ impl App {
         // `queue_to_save` rather than `build_queue_state`: `D` can empty the
         // queue now, and an empty one has to be written as such or the next
         // launch brings back what was just cleared.
-        if let Some(state) = persistence::queue_to_save(
-            &self.library,
-            self.player.queue(),
-            self.player.queue_position(),
-        ) && let Err(e) = persistence::save_queue(&state)
+        // Never offline: that queue is only the downloaded part of the saved
+        // one, and writing it back would lose every song that wasn't.
+        if !self.offline
+            && let Some(state) = persistence::queue_to_save(
+                &self.library,
+                self.player.queue(),
+                self.player.queue_position(),
+            )
+            && let Err(e) = persistence::save_queue(&state)
         {
             log::warn!("failed to save queue: {e}");
         }
@@ -3412,6 +3492,7 @@ impl App {
         {
             log::warn!("failed to save lyrics overrides: {e}");
         }
+        self.save_library_snapshot();
 
         result?;
         // The renewal itself belongs to `main.rs`: it is what builds a session
@@ -3440,6 +3521,8 @@ impl App {
             self.drain_search();
             self.ask_suggestions();
             self.drain_pages();
+            self.drain_downloads();
+            self.drain_premium();
             self.drain_radio();
             self.drain_covers();
             self.ensure_cover();
@@ -3694,6 +3777,11 @@ impl App {
                             KeyCode::Char('P') => self.open_add_picker(),
                             KeyCode::Char('g') => self.go_to(CardKind::Album),
                             KeyCode::Char('G') => self.go_to(CardKind::Artist),
+                            KeyCode::Char('w') => self.download_selected(),
+                            KeyCode::Char('W') => self.download_list(),
+                            KeyCode::Char('X') => self.delete_download(),
+                            KeyCode::Char('O') => self.toggle_play_downloads(),
+                            KeyCode::Char('S') => self.premium_key(),
                             KeyCode::Char('d')
                                 if self.active_panel == Panel::Songs && self.show_queue =>
                             {
@@ -3914,6 +4002,9 @@ impl App {
     /// `R`: replaces the queue with a station seeded from a song, which then
     /// tops itself up as it plays — see [`Self::refill_radio`].
     fn start_radio(&mut self) {
+        if self.offline_refuses("radio") {
+            return;
+        }
         let seed = self.radio_seed().and_then(|(pl, song)| {
             let t = self.library.track(pl, song)?;
             Some((
@@ -4095,6 +4186,9 @@ impl App {
     /// `L`: likes whatever is playing, or takes the like back — the GUI's
     /// heart button.
     fn like_playing(&mut self) {
+        if self.offline_refuses("liking") {
+            return;
+        }
         let Some((video_id, title)) = self
             .player
             .playing()
@@ -4123,6 +4217,9 @@ impl App {
     /// `d` on a playlist row: removes it from the playlist, on a second press.
     /// In Liked Music that is taking the like back.
     fn remove_from_playlist(&mut self) {
+        if self.offline_refuses("removing from a playlist") {
+            return;
+        }
         let Some(pl) = self.list_state.selected() else {
             return;
         };
@@ -4229,6 +4326,9 @@ impl App {
     /// Opens the variant picker for the playing track, fetching candidates in
     /// the background.
     fn open_lyrics_picker(&mut self) {
+        if self.offline_refuses("choosing lyrics") {
+            return;
+        }
         let Some(video_id) = self.current_video_id() else {
             self.notify("No track playing");
             return;
@@ -4504,6 +4604,7 @@ impl App {
             ("P", "+playlist"),
             ("g", "album"),
             ("G", "artist"),
+            ("w", "download"),
             ("j/k", "scroll"),
             ("PgUp/PgDn", "page"),
             ("Esc", "re-centre"),
@@ -4535,6 +4636,9 @@ impl App {
             ("A", "play next"),
             ("P", "+playlist"),
             ("R", "radio"),
+            ("w", "download"),
+            ("W", "download all"),
+            ("X", "delete download"),
             ("Esc", "back"),
             ("j/k", "select"),
             ("h/l", "panel"),
@@ -4559,6 +4663,9 @@ impl App {
             ("Tab", "section"),
             ("P", "+playlist"),
             ("R", "radio"),
+            ("w", "download"),
+            ("W", "download all"),
+            ("X", "delete download"),
             ("r", "retry"),
             ("s", "search"),
             ("j/k", "select"),
@@ -4582,6 +4689,11 @@ impl App {
                 ("?", "keys"),
                 ("y", "lyrics"),
                 ("s", "search"),
+                ("w", "download"),
+                ("W", "keep synced"),
+                ("X", "delete downloads"),
+                ("O", "disk/stream"),
+                ("S", "premium audio"),
                 ("R", "radio"),
                 ("P", "+playlist"),
             ],
@@ -4598,6 +4710,9 @@ impl App {
                 ("g", "album"),
                 ("G", "artist"),
                 ("d", "remove"),
+                ("w", "download"),
+                ("W", "keep synced"),
+                ("X", "delete download"),
                 ("y", "lyrics"),
                 ("s", "search"),
                 ("H", "recent"),
@@ -4618,6 +4733,8 @@ impl App {
                 ("P", "+playlist"),
                 ("g", "album"),
                 ("G", "artist"),
+                ("w", "download"),
+                ("X", "delete download"),
                 ("s", "search"),
                 ("H", "recent"),
                 ("L", "like"),
@@ -4638,6 +4755,8 @@ impl App {
                 ("P", "+playlist"),
                 ("g", "album"),
                 ("G", "artist"),
+                ("w", "download"),
+                ("X", "delete download"),
                 ("y", "lyrics"),
                 ("s", "search"),
                 ("L", "like"),
@@ -4728,6 +4847,12 @@ impl App {
         ("g", "Go to the selected song's album"),
         ("G", "Go to the selected song's artist"),
         ("Tab", "Next section (results, artist)"),
+        ("", ""),
+        ("w", "Download the song · playlist (left panel)"),
+        ("W", "Keep a playlist synced · download all"),
+        ("X", "Delete a download (twice)"),
+        ("O", "Play downloads from disk / stream"),
+        ("S", "Set up Premium audio (256 kbps)"),
         ("", ""),
         ("y", "Toggle lyrics"),
         ("c", "Choose lyrics source (in lyrics)"),
@@ -4980,7 +5105,15 @@ impl App {
         }
         let focused = self.active_panel == Panel::Playlists;
         let count = self.library.len();
-        let status = (count > 0).then(|| Line::styled(count.to_string(), theme::DIM));
+        let status = if self.offline {
+            // Said where it's always in view, since half the keys do nothing offline.
+            Some(Line::from(vec![
+                Span::styled("offline", theme::WARN),
+                Span::styled(format!("{SEP}{count}"), theme::DIM),
+            ]))
+        } else {
+            (count > 0).then(|| Line::styled(count.to_string(), theme::DIM))
+        };
         let body = section(frame, area, "Playlists", status, focused);
 
         if self.library.is_empty() {
@@ -5011,15 +5144,23 @@ impl App {
             .enumerate()
             .map(|(i, entry)| {
                 let playing = self.player.playing().is_some_and(|(pl, _)| pl == i);
+                let synced = self.downloads.is_synced(&entry.playlist.playlist_id);
+                let mut name = vec![Span::styled(
+                    truncate_line(
+                        &entry.playlist.title,
+                        name_w.saturating_sub(if synced { 2 } else { 0 }),
+                    ),
+                    if playing {
+                        theme::PLAYING
+                    } else {
+                        theme::PRIMARY
+                    },
+                )];
+                if synced {
+                    name.insert(0, Span::styled("↓ ", theme::ACCENT));
+                }
                 Row::new([
-                    Cell::from(Span::styled(
-                        truncate_line(&entry.playlist.title, name_w),
-                        if playing {
-                            theme::PLAYING
-                        } else {
-                            theme::PRIMARY
-                        },
-                    )),
+                    Cell::from(Line::from(name)),
                     // A playlist that failed to load would otherwise sit here
                     // reading "0", which is a lie about the playlist rather
                     // than a fact about the network.
@@ -5091,11 +5232,20 @@ impl App {
         }
 
         // While typing, the suggestions stand over whatever the last search found.
-        if search.suggestions().is_some() {
+        if let Some(suggested) = search.suggestions() {
             let playing = self.current_video_id();
+            let marks = self.item_marks(suggested);
             if let Some(items) = self.search.as_mut().and_then(SearchState::suggestions_mut) {
-                self.cover_target =
-                    render_item_list(frame, body, items, true, playing.as_deref(), None, true);
+                self.cover_target = render_item_list(
+                    frame,
+                    body,
+                    items,
+                    true,
+                    playing.as_deref(),
+                    None,
+                    true,
+                    &marks,
+                );
             }
             return;
         }
@@ -5151,6 +5301,7 @@ impl App {
 
         let detail = self.item_detail(search.items.selected());
         let playing = self.current_video_id();
+        let marks = self.item_marks(&search.items);
         let Some(search) = self.search.as_mut() else {
             return;
         };
@@ -5162,6 +5313,7 @@ impl App {
             playing.as_deref(),
             detail,
             true,
+            &marks,
         );
     }
 
@@ -5269,6 +5421,7 @@ impl App {
         // Every row of an album would only repeat its name.
         let show_album = !matches!(loaded, Some(Page::Album(_)));
         let playing = self.current_video_id();
+        let marks = self.item_marks(&view.items);
         let Some(view) = self.pages.last_mut() else {
             return;
         };
@@ -5280,6 +5433,7 @@ impl App {
             playing.as_deref(),
             detail,
             show_album,
+            &marks,
         );
     }
 
@@ -5459,15 +5613,15 @@ impl App {
             budget,
         ));
 
+        let duration = track.and_then(track_duration).unwrap_or_default();
+        let duration = match self.download_mark(track.and_then(|t| t.video_id.as_deref())) {
+            Some(mark) if mark == "↓" => format!("↓ {duration}"),
+            Some(progress) => progress,
+            None => duration,
+        };
         Row::new([
             Cell::from(Line::from(spans)),
-            Cell::from(
-                Line::styled(
-                    track.and_then(track_duration).unwrap_or_default(),
-                    theme::DIM,
-                )
-                .alignment(Alignment::Right),
-            ),
+            Cell::from(Line::styled(duration, theme::DIM).alignment(Alignment::Right)),
         ])
     }
 
@@ -6099,7 +6253,18 @@ impl App {
         let status = {
             let volume = self.player.volume();
             let muted = self.player.is_muted();
-            let mut spans = Vec::with_capacity(5);
+            let mut spans = Vec::with_capacity(9);
+            if !self.downloading.is_empty() {
+                spans.push(Span::styled(
+                    format!("↓ {} left", self.downloading.len()),
+                    theme::ACCENT,
+                ));
+                spans.push(Span::styled(SEP, theme::DIM));
+            }
+            if self.playing_from_disk() {
+                spans.push(Span::styled("disk", theme::DIM));
+                spans.push(Span::styled(SEP, theme::DIM));
+            }
             // Where in the queue, so how much is left is readable without `o`.
             if let Some(pos) = self.player.queue_position() {
                 spans.push(Span::styled(

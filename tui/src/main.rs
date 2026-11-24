@@ -38,6 +38,7 @@ use simplelog::{Config, LevelFilter, WriteLogger};
 use std::fs::File;
 use std::sync::Arc;
 
+use ytm_core::download::{self, Downloads};
 use ytm_core::{Session, library, persistence, session, shutdown};
 
 #[hotpath::main]
@@ -119,25 +120,42 @@ fn start(
     };
 
     let playlists = match rt.block_on(library::get_playlists(&yt)) {
-        Ok(p) => p,
+        Ok(p) => Some(p),
         Err(ytm_core::Error::SessionExpired) => {
             session.reauth()?;
             yt = session.build_client()?;
-            rt.block_on(library::get_playlists(&yt))?
+            Some(rt.block_on(library::get_playlists(&yt))?)
+        }
+        // No network, most likely. With something downloaded there is still
+        // music to play, so start offline rather than not at all.
+        Err(e) if !Downloads::load().items.is_empty() => {
+            log::warn!("get_playlists failed ({e}) — starting offline");
+            None
         }
         Err(e) => return Err(e.into()),
     };
+    let offline = playlists.is_none();
 
     let yt = Arc::new(yt);
 
     // Spawn per-playlist song fetches in the background so the TUI starts
     // immediately rather than waiting for all network calls to complete. The
     // fetcher outlives them: `r` on a playlist whose fetch failed asks again.
-    let (fetcher, songs_rx) =
-        library::LibraryFetcher::new(rt.handle(), Arc::clone(&yt), &playlists);
+    // Offline it is given nothing to fetch: the library is already whole.
+    let (fetcher, songs_rx) = library::LibraryFetcher::new(
+        rt.handle(),
+        Arc::clone(&yt),
+        playlists.as_deref().unwrap_or_default(),
+    );
 
     let saved_queue = persistence::load_queue();
-    let lib = library::Library::new(playlists);
+    let lib = match playlists {
+        Some(playlists) => library::Library::new(playlists),
+        None => download::offline_library(
+            persistence::load_library().unwrap_or_default(),
+            &Downloads::load(),
+        ),
+    };
     // Read after `Session::new` has ensured the file exists.
     let config = ytm_core::Config::load();
 
@@ -151,6 +169,7 @@ fn start(
         rt.handle().clone(),
         config,
         auto_reauth && session::can_auto_reauth(),
+        offline,
     )
     .run();
 

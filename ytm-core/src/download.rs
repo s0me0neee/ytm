@@ -123,6 +123,21 @@ impl Downloads {
         self.items.insert(video_id, download);
     }
 
+    /// Records another reason to keep a song already downloaded. `false` when
+    /// it isn't downloaded, and so has to be fetched.
+    pub fn claim(&mut self, video_id: &str, reason: &Reason) -> bool {
+        let Some(d) = self.items.get_mut(video_id) else {
+            return false;
+        };
+        match reason {
+            Reason::Manual => d.manual = true,
+            Reason::Playlist(id) => {
+                d.playlists.insert(id.clone());
+            }
+        }
+        true
+    }
+
     /// Drops a download and deletes its files, and the folders they leave empty.
     pub fn remove(&mut self, video_id: &str) -> Option<Download> {
         let gone = self.items.remove(video_id)?;
