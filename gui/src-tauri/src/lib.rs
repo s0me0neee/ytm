@@ -12,6 +12,7 @@ mod profile;
 mod radio;
 mod search;
 mod state;
+mod traffic_lights;
 mod translate;
 
 use std::sync::{Arc, Mutex};
@@ -110,6 +111,9 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let player = saved_player(&rt_handle, &config);
     let (downloader, download_rx) = downloads::downloader(&rt_handle, &config);
     let state = initial_state(session.clone(), player, config, downloader);
+    if let Some(window) = app.get_webview_window("main") {
+        traffic_lights::place(window.ns_window().ok());
+    }
     app.manage(state.clone());
     downloads::spawn_listener(app.handle().clone(), state.clone(), download_rx);
 
@@ -146,6 +150,22 @@ pub fn run() -> tauri::Result<()> {
             cover::handle(&request, responder);
         })
         .setup(setup)
+        .on_page_load(|webview, payload| {
+            if payload.event() == tauri::webview::PageLoadEvent::Finished {
+                traffic_lights::place(webview.window().ns_window().ok());
+            }
+        })
+        .on_window_event(|window, event| {
+            if matches!(
+                event,
+                tauri::WindowEvent::Resized(_)
+                    | tauri::WindowEvent::Focused(_)
+                    | tauri::WindowEvent::ThemeChanged(_)
+                    | tauri::WindowEvent::ScaleFactorChanged { .. }
+            ) {
+                traffic_lights::place(window.ns_window().ok());
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             auth::auth_status,
             auth::list_browsers,

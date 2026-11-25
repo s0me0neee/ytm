@@ -149,7 +149,11 @@ beside the workflows rather than in them because GitHub parses anything under
 - **The GUI's frontend.** `tauri::generate_context!()` embeds `frontendDist` at *compile*
   time, and `beforeBuildCommand` is run by the tauri CLI — which dist is not, it builds with
   plain cargo. So `bun run build` has to have run before `dist build`, on every runner, or
-  `ytm-gui` compiles against a `gui/dist` that does not exist. `--ignore-scripts` on the
+  `ytm-gui` compiles against a `gui/dist` that does not exist. The CLI also turns on tauri's
+  `custom-protocol` feature, without which tauri's build script makes a *dev* build whose
+  window loads `devUrl` and stays blank — so `gui/src-tauri/Cargo.toml` asks dist for it
+  (`[package.metadata.dist] features`), and a hand-run `cargo build -p ytm-gui` needs
+  `--features custom-protocol` too. `--ignore-scripts` on the
   install is deliberate: `react-devtools` drags in electron, whose postinstall downloads
   ~100MB and fails silently (above), and nothing in `bun run build` touches it. Node is
   still set up beside bun: `vite` and `tsc` carry a `node` shebang, which `bun run` honours.
@@ -1174,7 +1178,11 @@ The window's own title bar is hidden on the two platforms that have been looked 
 each gets there differently. macOS keeps its decorations and hides the bar with
 `titleBarStyle: "Overlay"`, which is what leaves the traffic lights floating over the
 app's own header (`IS_MAC` and the `pl-20` beside it in `App.tsx` are the space reserved
-for them; the header is 54px tall so its contents centre on the lights' y = 27). Linux has no equivalent — GTK either draws a title bar or it doesn't — so
+for them; the header is 54px tall so its contents centre on the lights' y = 27). The lights
+are put there by `traffic_lights.rs`, not by `trafficLightPosition`: wry re-applies that only
+on a redraw, AppKit's layout passes put the buttons back at the default spot without one
+(wry #1747), and a release build showed them 8pt above the header's midline. So the app sets
+the frames itself, at setup, page load, and every resize, focus, theme or scale change. Linux has no equivalent — GTK either draws a title bar or it doesn't — so
 `tauri.linux.conf.json` sets `decorations: false`, and the header carrying
 `data-tauri-drag-region` becomes the only way to move the window. Resizing still works:
 tao hit-tests a 5px border on an undecorated GTK window and starts the drag itself. What

@@ -30,6 +30,22 @@ simplelog = "0.12.2"
 tauri-plugin-opener = "2.7.1"
 tauri-plugin-clipboard-manager = "2.4.2"
 
+[features]
+# Serve the embedded frontend rather than `devUrl`. The tauri CLI turns this on
+# for `tauri build`; without it tauri's build script compiles a *dev* build,
+# whose window loads localhost:1420 and stays blank.
+custom-protocol = ["tauri/custom-protocol"]
+
+# dist builds with plain cargo, so it has to ask for the feature itself.
+[package.metadata.dist]
+features = ["custom-protocol"]
+
+# Placing the window buttons ourselves (`traffic_lights.rs`): tauri's own
+# `trafficLightPosition` is undone by AppKit's layout passes (wry #1747).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = "0.3.2"
+objc2-foundation = "0.3.2"
+
 [lints]
 workspace = true
 
