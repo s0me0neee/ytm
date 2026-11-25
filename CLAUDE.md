@@ -115,9 +115,11 @@ is not enough. `ytm-core/build.rs` finds it in one of two ways:
   (`brew install mpv`) and the distro package on Linux (`libmpv-dev`). On macOS that needs
   one more directory: Homebrew's `mpv.pc` requires `libarchive`, which is keg-only, so
   `pkg-config mpv` fails with "Package 'libarchive' … not found" and the link then fails
-  with `library 'mpv' not found` — while `cargo check`, which never links, passes. Add
-  `$(brew --prefix libarchive)/lib/pkgconfig` to `PKG_CONFIG_PATH`. `brew link mpv`
-  changes nothing; mpv is already linked.
+  with `library 'mpv' not found` — while `cargo check`, which never links, passes. So when
+  pkg-config fails on macOS, `build.rs` asks `brew --prefix mpv` for the library directory
+  instead (`homebrew_libmpv`), and no shell setup is needed. A shell profile line exporting
+  `PKG_CONFIG_PATH` was the old answer and failed in any terminal that hadn't loaded it.
+  `brew link mpv` changes nothing; mpv is already linked.
 
 [mpv-win]: https://github.com/shinchiro/mpv-winbuild-cmake/releases
 

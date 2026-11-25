@@ -20,10 +20,26 @@ fn main() {
     // mpv + ffmpeg from source via the mpv-build script at $MPV_SOURCE, which is
     // far heavier than linking the already-installed system libmpv.
     if let Err(e) = pkg_config::Config::new().probe("mpv") {
+        // Homebrew's mpv.pc requires keg-only libarchive, so pkg-config fails in
+        // any shell without its PKG_CONFIG_PATH line — the library itself is fine.
+        if let Some(lib) = homebrew_libmpv() {
+            println!("cargo:rustc-link-search=native={}", lib.display());
+            return;
+        }
         println!("cargo:warning=pkg-config could not locate libmpv: {e}");
         println!(
             "cargo:warning=set LIBMPV_DIR to the directory holding the libmpv import library \
              (libmpv.dll.a / libmpv.so / libmpv.dylib)"
         );
     }
+}
+
+fn homebrew_libmpv() -> Option<std::path::PathBuf> {
+    if std::env::var("CARGO_CFG_TARGET_OS").ok()? != "macos" {
+        return None;
+    }
+    let out = std::process::Command::new("brew").args(["--prefix", "mpv"]).output().ok()?;
+    let prefix = String::from_utf8(out.stdout).ok().filter(|_| out.status.success())?;
+    let lib = std::path::Path::new(prefix.trim()).join("lib");
+    lib.join("libmpv.dylib").exists().then_some(lib)
 }
