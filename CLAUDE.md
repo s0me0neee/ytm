@@ -598,22 +598,31 @@ tools/           not a member and not shipped — see `macos-check` above
 - **`download.rs`** — downloads for offline play. yt-dlp writes each song **as served, never
   re-encoded** (`-x --audio-format best` only changes the container), tagged and given a
   square cover by ffmpeg where it is installed, into `[download] dir` (default `YT Music` in
-  the OS's music folder) as `Artist/Album/Title [id].ext` — the id keeps two songs of one name
-  apart, and `clean` keeps every component legal on every filesystem. Format order is
+  the OS's music folder), **all in that one folder**, as `Artist - Title [id].ext`
+  (`target_stem`) — flat so the whole collection is browsable in place, the id keeping two
+  songs of one name apart, and `clean` keeping the name legal on every filesystem. Format order is
   `141/251/…` signed in (Premium's 256 kbps AAC, which also plays in Apple's players where
   Premium's Opus 774 would not) and `251/…` anonymously. Signed in means a `--cookies` file
   written from `browser.json` (`cookies_txt`, a 0600 temp in the config dir, gone when the run
   ends); the first signed-in failure clears `premium` for the session, so a broken setup costs
   one attempt, not one per song. Two run at once (`PARALLEL`), progress parsed off yt-dlp's
-  own `--progress-template`. Lyrics are fetched after the file and written beside it as
-  `.lrc` for other players, then handed back in `DownloadMsg::Done` for the frontend to keep —
-  see `lyrics.json` below; `downloads.json` holds no lyrics of its own.
+  own `--progress-template`. Lyrics are fetched after the file and written to
+  `lyrics/<same name>.lrc` (`lyrics_path`, `LYRICS_DIR`) — the **one** copy, which other
+  players can read and the app reads back offline (`Downloads::lyrics`). The name is the
+  audio's stem plus `.lrc`, never `with_extension`, which would cut a title like
+  `Mr. Brightside` at its dot. `StoredLyrics::to_lrc` writes `[ti:]`/`[ar:]`/`[al:]`, a
+  `[lrclib:<id>]` tag (what keys an AI translation in `translations.json`, so offline shows
+  that too), `[length:]`, then timed lines, untimed plain lines, or `[instrumental:yes]`;
+  `from_lrc` refuses a file without the `lrclib` tag, so an `.lrc` the app did not write is
+  never mistaken for one. `downloads.json` holds no lyrics of its own.
   `Downloads` is the index: each song's file and format, and *why* it is kept — `manual`, or
   the synced playlists holding it. `sync` brings it in line with a synced playlist's tracks
   as just fetched: what to download, and **orphans**, songs kept only for playlists that have
   since dropped them, which are offered for deletion rather than deleted. `contains` is the
   index alone (cheap enough per row per frame); `file` also checks the disk. `remove` deletes
-  the file, its `.lrc` and the folders they leave empty. `offline_library` is what an offline
+  the file and its `.lrc`, leaving both folders in place. `write_lyrics` replaces a downloaded
+  song's `.lrc` when another record is shown for it online (a `c` choice, say), so offline
+  shows what was last seen. `offline_library` is what an offline
   start shows: the `library.json` snapshot cut down to downloaded tracks, playlists left empty
   dropped, and a synthetic `Downloads` playlist (`__downloads__`) holding every download, since
   songs from search or an album page belong to no playlist of the user's.
@@ -648,13 +657,9 @@ tools/           not a member and not shipped — see `macos-check` above
   it does so only once the outcome is `Ready`, so a queue still waiting on a playlist files
   nothing. An older `queue.json` has no `track` and its search entries still drop, as before.
 
-  `lyrics.json` is more than the manual choices now: `matched` (a downloaded song's lrclib
-  record) and `records` (that record's lyrics, as `lyrics::StoredLyrics` — `TrackLyrics`
-  itself isn't serialisable, its lines being `lrclib`'s type). Keyed by record id, as
-  `translations.json` is, so offline a downloaded song shows its words **and** any AI
-  translation bought for them. Only downloads are kept, or the file would grow with every
-  song played. `keep` replaces a song's record when another is shown for it, `forget` drops
-  it with the download, and a record two songs share outlives one of them.
+  `lyrics.json` is the manual choices and nothing else: a downloaded song's words live in its
+  `.lrc` under the download folder (see `download.rs`), not here. A `lyrics.json` from the
+  short-lived build that kept `matched`/`records` in it still loads, the extra fields ignored.
   `library.json` is the snapshot an offline start reads, written on exit by an online session
   (`library_snapshot`); a playlist that failed to load this time keeps last time's copy rather
   than vanishing from it. `settings.json` gained `play_downloads`, the online choice between a
@@ -889,13 +894,14 @@ tools/           not a member and not shipped — see `macos-check` above
     player bar says how many are left and `disk` when the song playing is a file. Search and
     page rows can't call into `App` from `render_item_list`, a free fn holding the list
     mutably, so `item_marks` works their marks out first. A lyrics record shown online for a
-    downloaded song is kept in `lyrics.json` (from `remember_lyrics`, which every result passes
-    through), so offline shows what was last seen online.
+    downloaded song is written to its `.lrc` (`keep_lyrics_if_downloaded`, from
+    `remember_lyrics`, which every result passes through), so offline shows what was last seen
+    online.
     **Offline** is decided in `main.rs`: `get_playlists` failing with anything but an expired
     session, *and* something downloaded, starts the app on `offline_library` instead of
     quitting. The playlists header says `offline`; search, radio, pages, likes, adds, removes,
     the lyrics picker and refetches each say they need a connection (`offline_refuses`);
-    lyrics come from `lyrics.json` (`offline_lyrics`). Two things are **not written** offline,
+    lyrics come from the download's `.lrc` (`offline_lyrics`). Two things are **not written** offline,
     since each would lose data: `library.json` (the loaded library is only its downloaded
     part) and `queue.json` (a restored queue offline is only its downloaded entries — saving it
     turned a 196-song queue into one song, caught in testing). Simulate it with
@@ -1188,7 +1194,7 @@ classes in it. The design tokens are in `@theme`: colours, and a type scale (`te
 
 `downloads.rs` is the TUI's `app/downloads.rs` over again, as commands: the same
 `ytm_core::download` rules, so a song downloaded in one frontend is downloaded in the other
-(one `downloads.json`, one `lyrics.json`). `DownloadState` sits in `AppState` — the index,
+(one `downloads.json`, one folder of `.lrc`s). `DownloadState` sits in `AppState` — the index,
 progress, orphans and the `offline` flag, each a leaf lock never held while taking the library
 or the player. `spawn_listener` drains the downloader for the life of the app and emits
 `downloads-changed` with the whole `DownloadsView` (the page holds it as sets in
@@ -1205,8 +1211,8 @@ loads `offline_library`, keeps the client so network commands fail with "Offline
 a connection" from `actions::client`/`search::client`/`radio::start` rather than with a
 transport error, and the sidebar says so. `persist::save` writes neither `queue.json` nor
 `library.json` offline, for the reason the TUI doesn't; online it writes the library snapshot.
-`get_lyrics` answers from `lyrics.json` offline and keeps a downloaded song's record online,
-as does `choose_lyrics`. `setup` is out of `run` now, since the command list alone took `run`
+`get_lyrics` answers from the download's `.lrc` offline and rewrites it online when another
+record is shown, as does `choose_lyrics`. `setup` is out of `run` now, since the command list alone took `run`
 past clippy's hundred lines.
 
 `init_logging` opens `app.log` in the config directory, truncating, at the level and in the
