@@ -209,7 +209,7 @@ impl Browser {
 
     /// Lowercase form used as the on-disk format of the `.yt-tui-browser`
     /// marker file and `config.toml`'s `auth.cookie-browser` value.
-    fn as_config_str(self) -> &'static str {
+    pub const fn as_config_str(self) -> &'static str {
         match self {
             Self::Chrome => "chrome",
             Self::Firefox => "firefox",

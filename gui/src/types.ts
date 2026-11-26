@@ -71,6 +71,8 @@ export interface PlaybackStateView {
   loading: boolean;
   error: string | null;
   track: string | null;
+  /** What is streaming, `Opus 266k`; null for a file or before it is known. */
+  quality: string | null;
   playing: [number, number] | null;
   queue_position: number | null;
   queue_len: number;
@@ -186,6 +188,50 @@ export type Target =
   | { kind: "track"; track: Track }
   | { kind: "history"; index: number };
 
+export interface Choice {
+  value: string;
+  label: string;
+}
+
+/** `config.toml` as written; mirrors `config::Settings`. */
+export interface Settings {
+  lyricsOffset: number;
+  translateTo: string;
+  aiTranslation: boolean;
+  aiModel: string;
+  aiKeyEnv: string;
+  covers: boolean;
+  autoReauth: boolean;
+  cookieBrowser: string;
+  limiter: boolean;
+  headroomDb: number;
+  premiumStreaming: boolean;
+  normalize: boolean;
+  loudnessTarget: number;
+  /** Blank is the default folder. */
+  downloadDir: string;
+  premium: boolean;
+}
+
+export interface SettingsView {
+  settings: Settings;
+  /** Why the file couldn't be read; the page shows it and saves nothing over it. */
+  error: string | null;
+  path: string;
+  defaultDownloadDir: string;
+  languages: Choice[];
+  browsers: Choice[];
+  /** Whether the variable `aiKeyEnv` names is set for this process. */
+  aiKeyFound: boolean;
+  aiProvider: string;
+  aiDefaultModel: string;
+  maxLyricsOffset: number;
+  minHeadroomDb: number;
+  loudnessTargetRange: [number, number];
+  /** The token provider is installed, which Premium streaming needs. */
+  premiumInstalled: boolean;
+}
+
 export type TranslateMode = "off" | "free" | "ai";
 
 export type Route =
@@ -193,7 +239,8 @@ export type Route =
   | { kind: "playlist"; index: number }
   | { kind: "search"; query: string }
   | { kind: "album"; id: string }
-  | { kind: "artist"; id: string };
+  | { kind: "artist"; id: string }
+  | { kind: "settings" };
 
 /** The synthetic playlist search and radio tracks are filed under. */
 export const SEARCH_PLAYLIST_ID = "__search__";

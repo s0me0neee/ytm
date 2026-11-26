@@ -65,6 +65,7 @@ pub mod cover;
 pub mod download;
 pub mod error;
 pub mod library;
+pub mod loudness;
 pub mod lyrics;
 pub mod media;
 pub mod persistence;

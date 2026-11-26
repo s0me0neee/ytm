@@ -205,8 +205,13 @@ export function NowPlayingView(props: NowPlayingViewProps) {
                   onCommit={(v) => send("seek_to", { secs: v })}
                   onScrub={setScrub}
                 />
-                <div className="on-artwork mt-1.5 flex justify-between font-mono text-label text-ink-dim tabular-nums select-none">
+                <div className="on-artwork mt-1.5 flex items-center justify-between font-mono text-label text-ink-dim tabular-nums select-none">
                   <span>{formatTime(clock)}</span>
+                  {playback.quality && (
+                    <span key={playback.quality} className="quality-badge" title="The format streaming now">
+                      {playback.quality}
+                    </span>
+                  )}
                   <span>−{formatTime(Math.max(0, playback.total - clock))}</span>
                 </div>
                 <div className="mt-5 flex justify-center select-none">

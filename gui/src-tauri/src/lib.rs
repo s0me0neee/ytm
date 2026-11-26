@@ -11,6 +11,7 @@ mod player;
 mod profile;
 mod radio;
 mod search;
+mod settings;
 mod state;
 mod traffic_lights;
 mod translate;
@@ -79,7 +80,7 @@ fn initial_state(
         player: Arc::new(Mutex::new(player)),
         client: Arc::new(Mutex::new(None)),
         fetcher: Arc::new(Mutex::new(None)),
-        config: Arc::new(config),
+        config: Arc::new(std::sync::RwLock::new(Arc::new(config))),
         lyrics_overrides: Arc::new(Mutex::new(ytm_core::persistence::load_lyrics_overrides())),
         translations: Arc::new(Mutex::new(ytm_core::persistence::load_translations())),
         pending_refresh: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -209,6 +210,9 @@ pub fn run() -> tauri::Result<()> {
             lyrics::choose_lyrics,
             lyrics::clear_lyrics_override,
             translate::get_config,
+            settings::get_settings,
+            settings::save_settings,
+            settings::reveal_config,
             translate::translate_lyrics,
             profile::log_render_timing,
             history::get_history,
@@ -239,6 +243,8 @@ pub fn run() -> tauri::Result<()> {
                 // this is the last moment the media handle can be given up
                 // while its worker thread is still alive. See `media::shutdown`.
                 media::shutdown();
+                // The Premium token server, if this run started one.
+                ytm_core::premium::stop_server();
             }
         });
     Ok(())

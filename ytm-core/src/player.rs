@@ -206,15 +206,25 @@ impl Player {
     // ── downloads ────────────────────────────────────────────────────────────
 
     /// Every downloaded song's file, replacing what was known.
-    pub fn set_downloads(&mut self, files: std::collections::HashMap<String, std::path::PathBuf>) {
-        self.local = files;
+    pub fn set_downloads(
+        &mut self,
+        files: std::collections::HashMap<String, crate::download::Local>,
+    ) {
+        self.local.clear();
+        for (id, local) in files {
+            self.set_download(&id, Some(local));
+        }
     }
 
     /// One song downloaded, or (`None`) its download deleted.
-    pub fn set_download(&mut self, video_id: &str, file: Option<std::path::PathBuf>) {
+    pub fn set_download(&mut self, video_id: &str, file: Option<crate::download::Local>) {
         match file {
+            // The loudness goes to the engine, the one place it is read.
             Some(f) => {
-                self.local.insert(video_id.to_string(), f);
+                if let Some(lufs) = f.loudness {
+                    self.audio.remember_loudness(video_id, lufs);
+                }
+                self.local.insert(video_id.to_string(), f.path);
             }
             None => {
                 self.local.remove(video_id);
@@ -243,12 +253,12 @@ impl Player {
     /// Where `video_id` would play from now.
     #[must_use]
     pub fn source_of(&self, video_id: &str) -> Source {
-        let file = self.local.get(video_id).filter(|f| f.is_file());
-        source(
-            file.map(std::path::PathBuf::as_path),
-            self.play_downloads,
-            self.offline,
-        )
+        let file = self
+            .local
+            .get(video_id)
+            .map(std::path::PathBuf::as_path)
+            .filter(|f| f.is_file());
+        source(file, self.play_downloads, self.offline)
     }
 
     // ── accessors ────────────────────────────────────────────────────────────
@@ -393,6 +403,16 @@ impl Player {
     /// rounding it into a relative hop would cost up to half a second.
     pub fn seek_to(&self, secs: f64) {
         self.audio.send(Cmd::SeekAbs(secs.max(0.0)));
+    }
+
+    /// The output stage, changed while running: limiter, normalising, Premium streaming.
+    pub fn set_audio(&self, cfg: crate::config::Audio) {
+        self.audio.send(Cmd::Audio(cfg));
+    }
+
+    /// The signed-in client each song's loudness is asked for through.
+    pub fn set_client(&self, client: std::sync::Arc<ytmusicapi::YTMusicClient>) {
+        self.audio.set_client(client);
     }
 
     /// Sets the volume (0-100) and clears mute.

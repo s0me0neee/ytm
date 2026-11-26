@@ -1671,6 +1671,8 @@ impl App {
         // Restore the volume saved on the previous exit.
         let settings = persistence::load_settings();
         let mut player = Player::new(rt.clone(), config.audio);
+        // What each song's loudness is asked through, for normalising.
+        player.set_client(std::sync::Arc::clone(&yt));
         player.set_volume(settings.volume);
         let downloads = Downloads::load();
         player.set_downloads(downloads.files());
@@ -6263,6 +6265,9 @@ impl App {
             }
             if self.playing_from_disk() {
                 spans.push(Span::styled("disk", theme::DIM));
+                spans.push(Span::styled(SEP, theme::DIM));
+            } else if let Some(quality) = ast.quality.as_deref() {
+                spans.push(Span::styled(quality.to_string(), theme::DIM));
                 spans.push(Span::styled(SEP, theme::DIM));
             }
             // Where in the queue, so how much is left is readable without `o`.

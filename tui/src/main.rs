@@ -80,8 +80,16 @@ fn main() -> anyhow::Result<()> {
         renewed = true;
     }
 
+    let result = run(&session, &rt, renewed);
+    // The Premium token server, if this run started one, whichever way it ended.
+    ytm_core::premium::stop_server();
+    result
+}
+
+/// Starts, and starts again after each renewal, until the TUI quits.
+fn run(session: &Session, rt: &tokio::runtime::Runtime, mut renewed: bool) -> anyhow::Result<()> {
     loop {
-        match start(&session, &rt, !renewed)? {
+        match start(session, rt, !renewed)? {
             app::Exit::Quit => return Ok(()),
             app::Exit::Reauth => {
                 session.reauth()?;

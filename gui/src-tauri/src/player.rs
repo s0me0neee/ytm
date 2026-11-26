@@ -25,6 +25,8 @@ pub struct PlaybackStateView {
     pub loading: bool,
     pub error: Option<String>,
     pub track: Option<String>,
+    /// What is streaming, `Opus 266k`; `None` for a file or before it is known.
+    pub quality: Option<String>,
     /// The queue entry playing, rather than the queue.
     pub playing: Option<TrackRef>,
     pub queue_position: Option<usize>,
@@ -59,6 +61,7 @@ impl PlaybackStateView {
             || self.paused != other.paused
             || self.loading != other.loading
             || self.error != other.error
+            || self.quality != other.quality
             // Bit-compared, not `!=`. The question is "did this value change
             // since the last snapshot", not "are these two lengths close" --
             // it is either the same f64 carried over or a new one mpv
@@ -137,6 +140,7 @@ fn snapshot(state: &AppState) -> Option<PlaybackStateView> {
         loading: audio.loading,
         error: audio.error,
         track: audio.track,
+        quality: audio.quality,
         playing,
         queue_position: player.queue_position(),
         queue_len: player.queue().len(),

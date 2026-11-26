@@ -43,6 +43,27 @@ pub struct Download {
     /// The synced playlists holding it, by id.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub playlists: BTreeSet<String>,
+    /// Its integrated loudness in LUFS, measured when it was downloaded, so
+    /// normalising works offline. `None` for one made before this existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loudness: Option<f64>,
+}
+
+/// What the player needs to know of a download.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Local {
+    pub path: PathBuf,
+    pub loudness: Option<f64>,
+}
+
+impl Download {
+    #[must_use]
+    pub fn local(&self) -> Local {
+        Local {
+            path: self.path.clone(),
+            loudness: self.loudness,
+        }
+    }
 }
 
 /// Why a song is being downloaded, which decides when it stops being wanted.
@@ -99,11 +120,11 @@ impl Downloads {
 
     /// Every download whose file is still there, for the player to look up.
     #[must_use]
-    pub fn files(&self) -> HashMap<String, PathBuf> {
+    pub fn files(&self) -> HashMap<String, Local> {
         self.items
             .iter()
             .filter(|(_, d)| d.path.is_file())
-            .map(|(id, d)| (id.clone(), d.path.clone()))
+            .map(|(id, d)| (id.clone(), d.local()))
             .collect()
     }
 
@@ -302,6 +323,20 @@ pub fn cookies_txt(header: &str) -> String {
     out
 }
 
+/// The signed-in session as a cookie file for one yt-dlp run: 0600 in the
+/// config directory, which is 0700, and deleted when dropped. `None` signed out.
+pub(crate) fn session_cookie_jar() -> Option<tempfile::NamedTempFile> {
+    let header = session_cookie()?;
+    let mut file = tempfile::Builder::new()
+        .prefix("ytdlp-cookies-")
+        .suffix(".txt")
+        .tempfile_in(app_config_dir())
+        .inspect_err(|e| log::warn!("cookie file: {e}"))
+        .ok()?;
+    file.write_all(cookies_txt(&header).as_bytes()).ok()?;
+    Some(file)
+}
+
 /// The signed-in session's cookie header, from `browser.json`.
 fn session_cookie() -> Option<String> {
     let json: serde_json::Value =
@@ -345,27 +380,13 @@ struct Fetched {
     format: String,
 }
 
-/// One yt-dlp run. `cookies` is the session to sign in as, or none.
+/// One yt-dlp run. `jar` is the session to sign in as ([`session_cookie_jar`]), or none.
 fn yt_dlp(
     video_id: &str,
     stem: &Path,
-    cookies: Option<&str>,
+    jar: Option<&Path>,
     mut progress: impl FnMut(f32),
 ) -> std::result::Result<Fetched, String> {
-    // Created 0600 in the config directory, which is 0700, and gone when this returns.
-    let jar = match cookies {
-        Some(header) => {
-            let mut file = tempfile::Builder::new()
-                .prefix("ytdlp-cookies-")
-                .suffix(".txt")
-                .tempfile_in(app_config_dir())
-                .map_err(|e| format!("cookie file: {e}"))?;
-            file.write_all(cookies_txt(header).as_bytes())
-                .map_err(|e| format!("cookie file: {e}"))?;
-            Some(file)
-        }
-        None => None,
-    };
     // yt-dlp's output template reads `%(...)`, so a literal % in a title has to be doubled.
     let template = format!("{}.%(ext)s", stem.to_string_lossy().replace('%', "%%"));
     let mut cmd = crate::ytdlp::command();
@@ -405,7 +426,7 @@ fn yt_dlp(
         ]);
     }
     if let Some(jar) = &jar {
-        cmd.arg("--cookies").arg(jar.path());
+        cmd.arg("--cookies").arg(jar);
         // Signed in is the only case that needs a PO token, so the provider is
         // only pointed at here. Nothing installed, nothing added — see `premium`.
         cmd.args(crate::premium::yt_dlp_args());
@@ -480,7 +501,8 @@ pub enum DownloadMsg {
 #[derive(Clone)]
 pub struct Downloader {
     handle: tokio::runtime::Handle,
-    dir: PathBuf,
+    /// Shared, so a settings change reaches every clone at once.
+    dir: Arc<std::sync::Mutex<PathBuf>>,
     /// Still worth trying signed in: cleared for the session the first time it
     /// gets nothing, so every later song doesn't pay for the same failure.
     premium: Arc<AtomicBool>,
@@ -499,7 +521,7 @@ impl Downloader {
     ) -> Self {
         Self {
             handle,
-            dir: cfg.dir.clone(),
+            dir: Arc::new(std::sync::Mutex::new(cfg.dir.clone())),
             premium: Arc::new(AtomicBool::new(cfg.premium)),
             slots: Arc::new(tokio::sync::Semaphore::new(PARALLEL)),
             lyrics,
@@ -508,8 +530,21 @@ impl Downloader {
     }
 
     #[must_use]
-    pub fn dir(&self) -> &Path {
-        &self.dir
+    pub fn dir(&self) -> PathBuf {
+        self.dir
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Takes a settings change: the folder for the next download, and Premium
+    /// tried again even if this session had given up on it.
+    pub fn configure(&self, cfg: &crate::config::Download) {
+        self.dir
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone_from(&cfg.dir);
+        self.premium.store(cfg.premium, Ordering::Relaxed);
     }
 
     /// Queues `track`. The caller keeps one request per song in flight.
@@ -541,12 +576,21 @@ impl Downloader {
                     return;
                 }
             };
-            this.lyrics_for(&track, lyrics_override, &fetched.path)
-                .await;
+            let measured = fetched.path.clone();
+            // Network and CPU, so side by side; the slot stays held to bound ffmpeg runs too.
+            let ((), loudness) = tokio::join!(
+                this.lyrics_for(&track, lyrics_override, &fetched.path),
+                tokio::task::spawn_blocking(move || crate::loudness::measure(&measured))
+            );
+            let loudness = loudness.ok().flatten();
             log::info!(
-                "download: {video_id} → {} ({})",
+                "download: {video_id} → {} ({}, {})",
                 fetched.path.display(),
-                fetched.format
+                fetched.format,
+                loudness.map_or_else(
+                    || "loudness unmeasured".to_string(),
+                    |l| format!("{l:.1} LUFS")
+                )
             );
             let download = Download {
                 track,
@@ -554,6 +598,7 @@ impl Downloader {
                 format: fetched.format,
                 manual: false,
                 playlists: BTreeSet::new(),
+                loudness,
             };
             let _ = this.tx.send(DownloadMsg::Done {
                 video_id,
@@ -569,7 +614,7 @@ impl Downloader {
             .video_id
             .as_deref()
             .ok_or("the track has no video id")?;
-        let stem = target_stem(&self.dir, track).ok_or("the track has no video id")?;
+        let stem = target_stem(&self.dir(), track).ok_or("the track has no video id")?;
         if let Some(parent) = stem.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         }
@@ -586,9 +631,9 @@ impl Downloader {
             }
         };
         if self.premium.load(Ordering::Relaxed)
-            && let Some(cookies) = session_cookie()
+            && let Some(jar) = session_cookie_jar()
         {
-            match yt_dlp(video_id, &stem, Some(&cookies), &mut report) {
+            match yt_dlp(video_id, &stem, Some(jar.path()), &mut report) {
                 Ok(f) => return Ok(f),
                 Err(e) => {
                     log::warn!(
@@ -702,6 +747,7 @@ mod tests {
             format: "251 opus 136k".to_string(),
             manual: false,
             playlists: BTreeSet::new(),
+            loudness: None,
         }
     }
 

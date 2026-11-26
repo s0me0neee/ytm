@@ -307,8 +307,7 @@ impl App {
                     reason,
                 } => {
                     self.downloading.remove(&video_id);
-                    self.player
-                        .set_download(&video_id, Some(download.path.clone()));
+                    self.player.set_download(&video_id, Some(download.local()));
                     let title = download.track.title.clone().unwrap_or_default();
                     self.downloads.insert(video_id, *download, &reason);
                     self.download_batch.0 = self.download_batch.0.saturating_add(1);

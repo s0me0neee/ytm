@@ -286,11 +286,36 @@ tools/           not a member and not shipped — see `macos-check` above
   `Config` through `Player::new` — so the two frontends share one signal path rather than
   each configuring mpv for itself.
 
-  Related but *not* solved here: loudness varies by **7.8 LU** across the same five tracks
-  (−8.6 to −16.4 LUFS), which is the more audible defect and wants normalisation rather than
-  limiting. YouTube ships a per-track figure for it, but `yt-dlp -j` does not expose it — no
-  field matching loud/volume, top level or per format — so it would have to be measured or
-  read out of the player response directly.
+  **Loudness is normalised by gain alone**, ahead of the limiter. Songs measured from
+  −6.8 to −16.4 LUFS, a 7.8 LU spread, and that is the more audible defect. `af_chain`
+  puts a `volume=…dB:precision=float` before `alimiter`. A gain is a plain multiply in mpv's
+  float pipeline, so it reshapes nothing, unlike limiting. A loud master turned down to
+  `audio.loudness-target` (−14 LUFS) also comes off the ceiling, so the limiter rarely has
+  anything left to do. `Audio::gain_db` never turns a song *up*. A boost would push peaks
+  into the limiter, and YouTube gives no peak figure to say how far one could go.
+  The figure comes from `loudness.rs`. Online it is YouTube's own measurement: a signed-in
+  `player` request carries `trackAbsoluteLoudnessLkfs`, which yt-dlp never reads. An
+  anonymous request is `UNPLAYABLE` with no `audioConfig`. For a download it is ffmpeg's EBU
+  R128 integrated loudness, measured when the file is made and kept in `downloads.json`, so
+  normalising works offline. The two agree: −6.98 from YouTube, −7.0 from ffmpeg on the same
+  song. `spawn_loudness` asks on every `Play` and `PlayFile` whose figure isn't in
+  `Shared::loudness`, and on a `Prefetch` that gets past `MAX_PREFETCH` (the TUI prefetches per
+  cursor move, and a held `j` would otherwise be a request per row), so a queued song's figure is
+  there before it starts. Nothing is asked with `audio.normalize` off. Player passes a download's
+  stored figure to the engine and keeps only the path itself. The chain is
+  set before `loadfile`, and re-set if an answer lands for the song already playing.
+  `set_af` skips a chain that hasn't changed, since each set rebuilds mpv's filters.
+
+  **Premium streaming**: with `audio.premium` on, the provider installed and a session, a
+  resolve runs signed in (`SignIn`: the cookie jar plus the provider's *server* arguments)
+  and asks for `774/141/251`, which is Opus at ~260 kbps for most songs. Only the server is
+  used here: the script mode's ~9s per resolve is too long to keep someone waiting on a song.
+  Through the server it measured ~4s, *faster* than anonymous: Premium URLs have no warm-up
+  window, while anonymous ones are ~2.5s plus ~3s of it. The first signed-in failure clears
+  `Shared::premium` for the session, as downloads do, and so does having no session or no
+  server to sign in with; `Cmd::Audio` from the settings page
+  sets it again. Each resolve reports its format (`--print "%(acodec)s %(abr)s"`), which
+  `AudioState::quality` carries to the player bar ("Opus 266k").
 
   `pending_resolve` is the song a yt-dlp resolve is running for, and
   it is cleared only where that resolve is answered — never on an mpv event, which belongs
@@ -313,6 +338,16 @@ tools/           not a member and not shipped — see `macos-check` above
   without mpv: a file plays from disk when `play_downloads` is on or the session is offline,
   streams with the file as fallback otherwise, and offline with no file is `Unavailable`.
   `Player::prefetch` skips anything that won't stream.
+
+  A resolved URL is checked before mpv gets it (`serves_whole`), and two kinds of 403 are told
+  apart there. A **fresh** URL refuses every request for about 3s after yt-dlp returns it
+  (2.5–3.1s, measured on four songs), so a refused small chunk means *wait and ask again*:
+  only the chunk is polled while it warms up, and the whole file is asked once it serves.
+  Asked at once, every resolve looked dead, and a track took ~17s or never played. A URL that
+  serves a chunk but refuses the whole file is YouTube's chunk-only experiment, which no
+  wait fixes, so that one is resolved again. A cache miss stops mpv while it resolves;
+  otherwise the previous song played on under the new one's title. A prefetched URL is past
+  its warm-up by the time it is played, which is what keeps `n` instant.
 - **`player.rs`** — `Player`: queue, play modes, volume/mute, song-end advance. Leaving
   Shuffle restores the order the queue had before it (`unshuffled` + `reorder_to`), rather
   than sorting: a queue built by hand with `a` has an order the user chose, and across
@@ -644,6 +679,14 @@ tools/           not a member and not shipped — see `macos-check` above
   the first whose challenge solver handles YouTube's November 2026 player — before it, signed
   in finds no audio at all), no deno or node, or the provider not installed. Measured working:
   format 141, AAC at 256 kbps, square cover and tags, about 7s a song.
+  The provider also runs as a **server** (`server_args`), started on first use on bgutil's
+  port 4416 and stopped by `stop_server` when either frontend quits. It keeps its runtime
+  and token minter warm, so a signed-in resolve takes ~4s rather than the ~9s of a fresh
+  deno per run. `ping` checks for bgutil's own `/ping` reply, not just an open port, so a
+  server left behind by a crash is reused and anything else on the port is left alone.
+  Streaming uses only the server; downloads fall back to the script. A server that fails to
+  start sets `SERVER_FAILED`, so later runs don't each wait `SERVER_START` again; `stop_server`
+  (which `install` calls) clears it. The TUI stops the server on every exit path, errors included.
 - **`ytdlp.rs`** — which yt-dlp runs: the **newest** on `PATH`, not the first. Homebrew lagged
   at 2026.10.26 while 2026.11.23 fixed the solver, and `~/.local/bin` (uv, pipx) sorts after
   `/opt/homebrew/bin`, so `PATH` order alone left the app on a release that couldn't play.
@@ -744,10 +787,24 @@ tools/           not a member and not shipped — see `macos-check` above
   scale — and the sign flip is clamped *after* it rather than beside it, since `40` is both
   wrongly signed and out of range and a chain that fixed only the first left −40 dB standing,
   which `alimiter` rejects outright and so leaves no limiter at all.
+  `audio.premium`, `audio.normalize` and `audio.loudness-target` (clamped to
+  `LOUDNESS_TARGET_RANGE`, −24 to −6) are the rest of the audio section, described under
+  `playback.rs`.
   `download.dir` (`~` expanded; blank means the default) and `download.premium` (try the
   signed-in formats first) configure `download.rs`.
-  `remember_cookie_browser` writes back through `toml_edit`, so the user's comments and
-  formatting survive — this is the one file the app both reads and writes.
+  `remember_cookie_browser` is `Settings::read`, one field changed, `Settings::write`, so the
+  user's comments and formatting survive — this is the one file the app both reads and writes,
+  and it has one writer.
+  `Settings` is the file *as written*, for the GUI's settings page: unvalidated, since a page
+  has to show what was chosen (AI on with no key behind it) rather than what the app made of
+  it. `Config::from_table` reads through it, so there is one mapping from keys to values.
+  `Settings::entries` is the one list of (section, key, value): `edit` writes from it and
+  `unknown` checks the file against it, so a new setting is added to the struct, `Default`,
+  `from_table`, `config()` and that list, and nowhere else.
+  `Settings::write` sets only the keys that differ from the file, through `toml_edit`, and
+  keeps the comment beside a replaced value (`put` copies the old value's decor), so a save
+  from the page leaves the file as hand-editable as it was. A file that isn't valid TOML is
+  an error rather than a save, since writing over it would lose whatever the user meant.
 
 ### `tui/`
 
@@ -1249,6 +1306,20 @@ transport error, and the sidebar says so. `persist::save` writes neither `queue.
 `get_lyrics` answers from the download's `.lrc` offline and rewrites it online when another
 record is shown, as does `choose_lyrics`. `setup` is out of `run` now, since the command list alone took `run`
 past clippy's hundred lines.
+
+**Settings** (`settings.rs`, `views/SettingsPage.tsx`, `⌘,` or the sidebar's foot) is
+`config.toml` as a page. Every change is saved as it is made: switches and menus at once,
+text and numbers on Enter or blur, and Esc puts the field back. `save_settings` writes, reloads
+`Config`, and applies it to the running app wherever it can. The limiter goes through
+`Player::set_audio` → `Cmd::Audio`, which swaps mpv's `af` mid-song. The command is async and
+runs through `off_main`, since a save is a read, an fsync'd write and a reload. The download folder
+and Premium go through `Downloader::configure`, which also re-arms a Premium the session had
+given up on. Everything that reads `AppState::config()` (translation, the AI flag) changes at
+once, and `config-changed` has the window fetch `get_config` again for the lyric offset. Only
+`ui.covers`, the terminal app's, waits for a restart, and the page says so. `aiKeyFound` is
+checked against *this process's* environment, because a windowed app opened from the Dock
+does not inherit a shell's exports — the usual reason `I` quietly falls back to the free
+translator.
 
 `init_logging` opens `app.log` in the config directory, truncating, at the level and in the
 format `tui/src/main.rs` uses. Without it every `log::` line in `ytm-core` is discarded, and a

@@ -264,6 +264,12 @@ pub fn bootstrap(app: &AppHandle, state: &AppState) -> Result<(), String> {
 
     let yt = Arc::new(yt);
     *state.client.lock().map_err(|e| e.to_string())? = Some(Arc::clone(&yt));
+    // What each song's loudness is asked through, for normalising.
+    state
+        .player
+        .lock()
+        .map_err(|e| e.to_string())?
+        .set_client(Arc::clone(&yt));
 
     let (fetcher, songs_rx) = library::LibraryFetcher::new(&rt_handle, Arc::clone(&yt), &playlists);
     // Kept rather than dropped: `refetch_playlist` below needs it to ask again

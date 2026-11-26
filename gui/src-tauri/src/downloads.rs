@@ -218,7 +218,7 @@ fn handle(app: &AppHandle, state: &AppState, msg: DownloadMsg) {
             reason,
         } => {
             if let Ok(mut player) = state.player.lock() {
-                player.set_download(&video_id, Some(download.path.clone()));
+                player.set_download(&video_id, Some(download.local()));
             }
             let title = download.track.title.clone().unwrap_or_default();
             if let Ok(mut index) = d.index.lock() {

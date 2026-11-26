@@ -26,6 +26,7 @@ const GUI_KEYMAP: [string, string][] = [
   ["i", "Toggle translation"],
   ["I", "Translate with the AI model"],
   ["", ""],
+  ["⌘ ,", "Settings"],
   ["?", "Show this help"],
   ["Esc", "Close · back"],
 ];

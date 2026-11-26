@@ -1,12 +1,15 @@
 import { memo, useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { ArrowDownToLine, Home, RotateCw, WifiOff } from "lucide-react";
+import { ArrowDownToLine, Home, RotateCw, Settings2, WifiOff } from "lucide-react";
 import { motion } from "motion/react";
 import { call } from "../api";
 import { useActions, useAppState } from "../context";
+import { IS_MAC } from "../platform";
 import { SEARCH_PLAYLIST_ID, type PremiumView } from "../types";
 import { useMenu } from "./Menu";
 import { Thumbnail } from "./Thumbnail";
+
+const SETTINGS_KEY = IS_MAC ? "⌘," : "Ctrl+,";
 
 /** The current item's fill: one element that slides to whichever item is current. Memoised: a
  * `layoutId` element measures itself on every render, and the sidebar renders per download percent. */
@@ -97,6 +100,7 @@ export const PlaylistNav = memo(function PlaylistNav({
   const menu = useMenu();
   const selected = route.kind === "playlist" ? route.index : null;
   const home = route.kind === "home";
+  const settings = route.kind === "settings";
   const shown = playlists.map((p, i) => ({ p, i })).filter(({ p }) => p.playlist_id !== SEARCH_PLAYLIST_ID);
 
   return (
@@ -164,6 +168,18 @@ export const PlaylistNav = memo(function PlaylistNav({
         ))}
       </ul>
       <DownloadsSection />
+      <button
+        onClick={() => navigate({ kind: "settings" })}
+        aria-current={settings ? "page" : undefined}
+        className="nav-item mt-3"
+      >
+        {settings && <NavHighlight />}
+        <span className="flex h-7 w-7 flex-shrink-0 items-center justify-center rounded-md bg-surface-2">
+          <Settings2 size={14} />
+        </span>
+        <span className="min-w-0 flex-1 truncate">Settings</span>
+        <span className="font-mono text-label text-ink-ghost">{SETTINGS_KEY}</span>
+      </button>
     </nav>
   );
 });

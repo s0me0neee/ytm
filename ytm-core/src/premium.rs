@@ -11,8 +11,12 @@
 //! What the user still needs: node or deno, and yt-dlp 2026.11.23 or later,
 //! the first release whose challenge solver handles YouTube's current player.
 
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
@@ -49,22 +53,160 @@ fn server_dir() -> PathBuf {
     source_dir().join("server")
 }
 
-/// The extra yt-dlp arguments that let a signed-in run use the provider, or
-/// none when it isn't installed.
+/// The extra yt-dlp arguments that let a signed-in run use the provider: the
+/// server when it can be had, else the script — or none when it isn't installed.
 #[must_use]
 pub fn yt_dlp_args() -> Vec<String> {
     if !installed() {
         return Vec::new();
     }
-    vec![
-        "--plugin-dirs".to_string(),
-        plugins_dir().to_string_lossy().into_owned(),
-        "--extractor-args".to_string(),
-        format!(
+    server_args().unwrap_or_else(|| {
+        provider_args(format!(
             "youtubepot-bgutilscript:server_home={}",
             server_dir().to_string_lossy()
-        ),
+        ))
+    })
+}
+
+/// The plugin, and `extractor` saying how it reaches the token minter.
+fn provider_args(extractor: String) -> Vec<String> {
+    let plugins = plugins_dir().to_string_lossy().into_owned();
+    vec![
+        "--plugin-dirs".to_string(),
+        plugins,
+        "--extractor-args".to_string(),
+        extractor,
     ]
+}
+
+/// Where the provider listens when the app runs it as a server: bgutil's own default.
+const SERVER_PORT: u16 = 4416;
+/// How long a fresh server gets to answer before the script is used instead.
+const SERVER_START: Duration = Duration::from_secs(20);
+
+/// The server this process started, so it can be stopped on the way out.
+static SERVER: Mutex<Option<Child>> = Mutex::new(None);
+/// Set when a start failed, so later runs don't each wait [`SERVER_START`] again.
+static SERVER_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// yt-dlp's arguments for the provider running as a server, starting it if it
+/// isn't. A server keeps its runtime and token minter warm between runs: a
+/// signed-in resolve measured ~4s through it against ~9s through the script,
+/// which starts a fresh deno or node every time. `None` when it can't be had.
+///
+/// Blocking, up to [`SERVER_START`] the first time; call it from a worker.
+#[must_use]
+pub fn server_args() -> Option<Vec<String>> {
+    let args = || {
+        provider_args(format!(
+            "youtubepot-bgutilhttp:base_url=http://127.0.0.1:{SERVER_PORT}"
+        ))
+    };
+    if !installed() || SERVER_FAILED.load(Ordering::Relaxed) {
+        return None;
+    }
+    if ping() {
+        return Some(args());
+    }
+    // Held while it starts, so a second caller waits for this one's server.
+    let mut slot = SERVER.lock().unwrap_or_else(PoisonError::into_inner);
+    if ping() {
+        return Some(args());
+    }
+    let running = slot
+        .as_mut()
+        .is_some_and(|c| matches!(c.try_wait(), Ok(None)));
+    if !running {
+        let Some(child) = spawn_server() else {
+            SERVER_FAILED.store(true, Ordering::Relaxed);
+            return None;
+        };
+        *slot = Some(child);
+    }
+    let deadline = Instant::now() + SERVER_START;
+    while !ping() {
+        if Instant::now() >= deadline {
+            log::warn!("premium: the token server didn't answer — using the script");
+            SERVER_FAILED.store(true, Ordering::Relaxed);
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    log::info!("premium: token server up on port {SERVER_PORT}");
+    Some(args())
+}
+
+/// Stops the server this process started. One left behind by a crash is found
+/// by [`ping`] at the next start and used rather than started again.
+pub fn stop_server() {
+    SERVER_FAILED.store(false, Ordering::Relaxed);
+    if let Some(mut child) = SERVER.lock().unwrap_or_else(PoisonError::into_inner).take() {
+        let _ = child.kill();
+        let _ = child.wait();
+        log::info!("premium: token server stopped");
+    }
+}
+
+fn spawn_server() -> Option<Child> {
+    let server = server_dir();
+    let port = SERVER_PORT.to_string();
+    // Built with npm it is JavaScript under `build/`; installed with deno it runs from source.
+    let mut cmd = if server.join("build/main.js").is_file() && which::which("node").is_ok() {
+        let mut cmd = Command::new("node");
+        cmd.args(["build/main.js", "--port", &port]);
+        cmd
+    } else if which::which("deno").is_ok() {
+        let mut cmd = Command::new("deno");
+        cmd.args(["run", "-A", "src/main.ts", "--port", &port]);
+        cmd
+    } else {
+        log::warn!("premium: no runtime to start the token server with");
+        return None;
+    };
+    let log = std::fs::File::create(root().join("server.log")).ok();
+    cmd.current_dir(&server)
+        .stdin(Stdio::null())
+        .stdout(
+            log.as_ref()
+                .and_then(|f| f.try_clone().ok())
+                .map_or_else(Stdio::null, Stdio::from),
+        )
+        .stderr(log.map_or_else(Stdio::null, Stdio::from));
+    match cmd.spawn() {
+        Ok(child) => {
+            log::info!("premium: starting the token server (pid {})", child.id());
+            Some(child)
+        }
+        Err(e) => {
+            log::warn!("premium: couldn't start the token server ({e})");
+            None
+        }
+    }
+}
+
+/// Whether a bgutil server answers on [`SERVER_PORT`]. A raw request rather
+/// than an HTTP client: one GET to localhost, from threads with no runtime.
+fn ping() -> bool {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], SERVER_PORT));
+    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300))
+    else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    if stream
+        .write_all(b"GET /ping HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
+        .is_err()
+    {
+        return false;
+    }
+    let mut reply = String::new();
+    let _ = stream.take(4096).read_to_string(&mut reply);
+    is_bgutil_pong(&reply)
+}
+
+/// A `/ping` answer from bgutil's server, and not just anything on the port.
+fn is_bgutil_pong(reply: &str) -> bool {
+    reply.starts_with("HTTP/1.") && reply.contains(" 200 ") && reply.contains("\"server_uptime\"")
 }
 
 /// Both halves are in place: the checked plugin, and a script that was built.
@@ -222,6 +364,8 @@ fn run(program: &str, args: &[&str], dir: &Path) -> Result<(), String> {
 /// the plugin and the script's npm dependencies, whose install scripts run.
 pub fn install(mut step: impl FnMut(&str)) -> Result<(), String> {
     let runtime = Runtime::find().ok_or("install deno or node first, then try again")?;
+    // It runs out of the folder about to be replaced.
+    stop_server();
     if which::which("git").is_err() {
         return Err("git isn't installed".to_string());
     }
@@ -327,6 +471,31 @@ fn download(url: &str) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_bgutils_answer_counts_as_its_server() {
+        let pong = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"server_uptime\":1.4,\"version\":\"2.0.2\"}";
+        assert!(is_bgutil_pong(pong));
+        assert!(!is_bgutil_pong(
+            "HTTP/1.1 404 Not Found\r\n\r\n{\"server_uptime\":1}"
+        ));
+        assert!(!is_bgutil_pong(
+            "HTTP/1.1 200 OK\r\n\r\n<html>some other app</html>"
+        ));
+        assert!(!is_bgutil_pong(""));
+    }
+
+    /// Starts the real server and checks it answers. `cargo test -p ytm-core
+    /// premium -- --ignored`, with the provider installed.
+    #[test]
+    #[ignore = "starts the installed token server"]
+    fn the_token_server_starts_and_answers() {
+        assert!(installed(), "set up Premium audio first");
+        let args = server_args().expect("server");
+        assert!(args.iter().any(|a| a.contains("bgutilhttp")), "{args:?}");
+        assert!(ping());
+        stop_server();
+    }
 
     #[test]
     fn yt_dlp_versions_compare_as_dates() {

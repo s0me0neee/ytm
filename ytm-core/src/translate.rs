@@ -102,6 +102,12 @@ pub fn normalise_language(code: &str) -> Option<&'static str> {
         .find(|known| known.eq_ignore_ascii_case(want))
 }
 
+/// Every code [`normalise_language`] accepts, for a settings page to offer.
+#[must_use]
+pub fn supported_languages() -> Vec<&'static str> {
+    rust_translate::supported_languages::get_languages()
+}
+
 /// English names for the codes [`normalise_language`] accepts.
 ///
 /// Only the AI path needs these, and it needs them badly: asked to translate

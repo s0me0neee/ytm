@@ -69,6 +69,7 @@ import { AlbumView, loadAlbum } from "./views/AlbumView";
 import { ArtistView } from "./views/ArtistView";
 import { HomeView } from "./views/HomeView";
 import { NowPlayingView } from "./views/NowPlayingView";
+import { SettingsPage } from "./views/SettingsPage";
 import { FILTER_INPUT_ID, PlaylistPage } from "./views/PlaylistPage";
 import { SearchPage } from "./views/SearchPage";
 import "./App.css";
@@ -151,6 +152,8 @@ function Page({
       return <AlbumView id={route.id} />;
     case "artist":
       return <ArtistView id={route.id} />;
+    case "settings":
+      return <SettingsPage />;
   }
 }
 
@@ -273,6 +276,8 @@ function App() {
       listen<PlaybackStateView>("playback-state", (e) => setPlayback(e.payload)),
       listen("history-changed", () => void invoke<HistoryView>("get_history").then(setHistory)),
       listen<string>("radio-notice", (e) => toast(e.payload)),
+      // The settings page saved: the lyric offset and translation are read from this.
+      listen("config-changed", () => void invoke<ConfigView>("get_config").then(setConfig)),
     ];
     return () => {
       window.clearTimeout(refreshTimer.current);
@@ -765,6 +770,11 @@ function App() {
       }
       // A dialog or menu owns the keyboard while it is open.
       if (overlayOpen()) return;
+      if ((e.metaKey || e.ctrlKey) && e.key === ",") {
+        e.preventDefault();
+        navigate({ kind: "settings" });
+        return;
+      }
       if (e.metaKey && (e.key === "[" || e.key === "]")) {
         e.preventDefault();
         if (e.key === "[") back();
@@ -806,7 +816,7 @@ function App() {
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [back, forward]);
+  }, [back, forward, navigate]);
 
   const searchFor = useCallback(
     (q: string) => {
