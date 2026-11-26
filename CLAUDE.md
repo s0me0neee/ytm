@@ -988,11 +988,36 @@ the route — changes on real events, never on the 250ms tick). They are split s
 a heart, which only needs an action, is not re-rendered by a like or a track change.
 `App`'s middle column is a memoised `Content` for the same reason.
 
-**Interaction is instant, on purpose.** No hover or press effect has a CSS transition: a 120ms
-fade on a row's hover background read as the highlight lagging the pointer, on the way in and
-on the way out, and Tailwind's `transition` utility put 150ms on every button. The rule in
-`App.css` is that transitions are for things that *move* (the queue panel sliding the player,
-the lyric sheet), never for feedback. A click is kept cheap the same way: `TrackRow` is
+**Everything animates, and feedback arrives fast and leaves slowly.** An earlier build had no
+hover transitions at all, because a symmetric 120ms fade read as the highlight lagging the
+pointer. The rule now is asymmetric, from `App.css`'s motion tokens: a hover takes
+`--hover-in` (70ms) to arrive and `--hover-out` (220ms) to leave. That rule lives in `@layer base`
+for every button, link, label, input and row, so a component's own `transition` (the lyric
+lines, the rail) still wins. A row's or card's hidden controls use the fast duration while their
+*ancestor* is hovered, or they would appear a beat behind it. Moving through a menu or the
+search suggestions is instant (`transition-duration: 0ms` on the highlighted item), and only
+the item left behind fades. Press is a spring in `scale` (`.btn`, `.btn-icon`, `.round-control`,
+`.card-action`, …). `motion`'s curves come from `easing.ts`, the numbers behind `--ease-out`
+and `--ease-panel`, and the queue panel animates to `var(--queue-w)` itself. A list's stagger
+stops at the 30th row, past which rows are off screen and a long playlist would start an
+animation per row. `NavHighlight` is memoised, since a `layoutId` element measures itself on
+every render and the sidebar renders once per download percent.
+Keyframes animate `translate`/`scale` rather than `transform`, since Tailwind 4's translate
+utilities are the `translate` property and an animation with fill would override one.
+Pages enter from the side they are navigated towards (`Content`, keyed by route, with `dir`
+from the nav stack) and never exit, since an exit would hold the old page while the column
+scrolls to the top under it. A page's sections, a list's rows and a shelf's cards rise in a
+stagger (`.stagger`, and `.route-view` for sections). Every child carries the same animation
+*name* and only the delay varies with `nth-child`, so a row renumbered by a removal never
+replays it. The sidebar's current item is one `motion` element (`NavHighlight`, a `layoutId`)
+that slides between items. The queue panel opens by *width* on the rail's own curve, so the
+column and the island give way together. Radix menus, tooltips and dialogs animate on
+`data-state="closed"` as well as open, and Radix holds them mounted until that ends.
+Play/pause, mode, mute and the heart turn in when their icon changes (`.icon-swap`,
+`.heart-pop`, keyed by state), and the player bar's title and cover rise in on a track change.
+`prefers-reduced-motion` collapses all of it: a media query for CSS, and
+`MotionConfig reducedMotion="user"` for `motion`.
+A click is kept cheap the same way: `TrackRow` is
 memoised on plain values (`play`, `liked`, `number`) behind handlers that read the list's
 latest state through a ref, and selection is a `data-selected` attribute moved on the DOM, so
 clicking a row in a 190-row playlist re-renders nothing. Measured click-to-frame went from a
@@ -1134,7 +1159,7 @@ stored copy: if the song is still where it was played from it is played there, s
 and the rest of that playlist behave exactly as from the library, and only a playlist that is
 gone (or a search track that never had one) falls back to `place_search_result`. The
 frontend's home page is `HomeView`, the route the app starts on; its sidebar entry is
-highlighted like a playlist's, instantly (it used to slide, which read as lag). A companion list of recently played *playlists* was built and then removed — the
+highlighted like a playlist's, by the same sliding `NavHighlight`. A companion list of recently played *playlists* was built and then removed — the
 `playlists` field went with it, and an older `history.json` still carrying one loads fine,
 since serde ignores what it no longer knows about.
 

@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { AnimatePresence } from "motion/react";
+import { AnimatePresence, MotionConfig, motion } from "motion/react";
 import * as Tooltip from "@radix-ui/react-tooltip";
 import { Toaster, toast } from "sonner";
 import {
@@ -47,6 +47,8 @@ import {
   type TrackMenuExtras,
 } from "./context";
 import { errorText } from "./format";
+import { EASE_OUT, PANEL_TRANSITION } from "./easing";
+import { IS_MAC } from "./platform";
 import { rememberSearch } from "./recent";
 import type {
   ConfigView,
@@ -77,8 +79,6 @@ const SEARCH_INPUT_ID = "search";
 const MAX_BACK = 50;
 const TOAST_OFFSET = "calc(var(--player-bar-h) + 0.25rem)";
 const TOAST_OPTIONS = { unstyled: true, classNames: { toast: "toast", error: "toast-error" } };
-// macOS overlays the traffic lights on the header; they end at x 72 and are centred on y 27.
-const IS_MAC = navigator.userAgent.includes("Mac OS X");
 
 /** The backend's view as sets, so a row's lookup is one `has`. */
 function downloadsOf(v: DownloadsView): Downloads {
@@ -103,6 +103,34 @@ function overlayOpen(): boolean {
 /** The middle column, memoised so the 250ms playback tick never reaches it. */
 const Content = memo(function Content({
   route,
+  dir,
+  history,
+  onPlayHistory,
+  onRetry,
+}: {
+  route: Route;
+  /** 1 going forward, -1 going back: which side the page comes in from. */
+  dir: 1 | -1;
+  history: HistoryView | null;
+  onPlayHistory: (i: number) => void;
+  onRetry: (i: number) => void;
+}) {
+  // Enter only: an exit would hold the old page on screen while the column scrolls to the top under it.
+  return (
+    <motion.div
+      key={JSON.stringify(route)}
+      initial={{ opacity: 0, x: dir * 24 }}
+      animate={{ opacity: 1, x: 0 }}
+      transition={{ duration: 0.34, ease: EASE_OUT }}
+      className="route-view"
+    >
+      <Page route={route} history={history} onPlayHistory={onPlayHistory} onRetry={onRetry} />
+    </motion.div>
+  );
+});
+
+function Page({
+  route,
   history,
   onPlayHistory,
   onRetry,
@@ -124,7 +152,7 @@ const Content = memo(function Content({
     case "artist":
       return <ArtistView id={route.id} />;
   }
-});
+}
 
 function App() {
   const [signedIn, setSignedIn] = useState<boolean | null>(null);
@@ -132,7 +160,11 @@ function App() {
   const [libraryLoaded, setLibraryLoaded] = useState(false);
   const [bootstrapError, setBootstrapError] = useState<string | null>(null);
   const [playlists, setPlaylists] = useState<PlaylistView[]>([]);
-  const [nav, setNav] = useState<{ stack: Route[]; at: number }>({ stack: [{ kind: "home" }], at: 0 });
+  const [nav, setNav] = useState<{ stack: Route[]; at: number; dir: 1 | -1 }>({
+    stack: [{ kind: "home" }],
+    at: 0,
+    dir: 1,
+  });
   const [playback, setPlayback] = useState<PlaybackStateView | null>(null);
   const [currentTrack, setCurrentTrack] = useState<Track | null>(null);
   const [view, setView] = useState<"library" | "now-playing">("library");
@@ -174,11 +206,14 @@ function App() {
     setNav((n) => {
       if (sameRoute(n.stack[n.at], next)) return n;
       const stack = [...n.stack.slice(Math.max(0, n.at + 1 - MAX_BACK), n.at + 1), next];
-      return { stack, at: stack.length - 1 };
+      return { stack, at: stack.length - 1, dir: 1 };
     });
   }, []);
-  const back = useCallback(() => setNav((n) => (n.at > 0 ? { ...n, at: n.at - 1 } : n)), []);
-  const forward = useCallback(() => setNav((n) => (n.at < n.stack.length - 1 ? { ...n, at: n.at + 1 } : n)), []);
+  const back = useCallback(() => setNav((n) => (n.at > 0 ? { ...n, at: n.at - 1, dir: -1 } : n)), []);
+  const forward = useCallback(
+    () => setNav((n) => (n.at < n.stack.length - 1 ? { ...n, at: n.at + 1, dir: 1 } : n)),
+    [],
+  );
 
   const mainRef = useRef<HTMLElement>(null);
   useEffect(() => {
@@ -782,6 +817,7 @@ function App() {
   );
 
   return (
+    <MotionConfig reducedMotion="user">
     <Tooltip.Provider delayDuration={500} skipDelayDuration={200}>
       <ActionsContext.Provider value={actions}>
       <StateContext.Provider value={appState}>
@@ -835,11 +871,23 @@ function App() {
                       </button>
                     </div>
                   )}
-                  <Content route={route} history={history} onPlayHistory={onPlayHistory} onRetry={retryPlaylist} />
+                  <Content route={route} dir={nav.dir} history={history} onPlayHistory={onPlayHistory} onRetry={retryPlaylist} />
                 </main>
-                {showQueue && (
-                  <QueuePanel entries={queue} onJump={onJumpQueue} onRemove={onRemoveQueue} onClear={onClearQueue} />
-                )}
+                <AnimatePresence initial={false}>
+                  {showQueue && (
+                    // Width, not a slide: the column beside it gives up its room as the panel takes it.
+                    <motion.div
+                      key="queue"
+                      initial={{ width: 0, opacity: 0 }}
+                      animate={{ width: "var(--queue-w)", opacity: 1 }}
+                      exit={{ width: 0, opacity: 0 }}
+                      transition={PANEL_TRANSITION}
+                      className="flex flex-shrink-0 justify-end overflow-hidden"
+                    >
+                      <QueuePanel entries={queue} onJump={onJumpQueue} onRemove={onRemoveQueue} onClear={onClearQueue} />
+                    </motion.div>
+                  )}
+                </AnimatePresence>
               </div>
             )}
 
@@ -888,6 +936,7 @@ function App() {
       </StateContext.Provider>
       </ActionsContext.Provider>
     </Tooltip.Provider>
+    </MotionConfig>
   );
 }
 

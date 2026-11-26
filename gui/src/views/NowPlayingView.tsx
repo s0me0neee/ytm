@@ -1,23 +1,22 @@
 import { useCallback, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
-import { ChevronDown, Heart, Languages, ListMusic, MessageSquareText, MoreHorizontal, RotateCw } from "lucide-react";
+import { ChevronDown, Languages, ListMusic, MessageSquareText, MoreHorizontal, RotateCw } from "lucide-react";
 import { send } from "../api";
 import { openMenuFrom, useMenu } from "../components/Menu";
 import { Slider } from "../components/Slider";
 import { Thumbnail } from "../components/Thumbnail";
 import { Tip } from "../components/Tip";
 import { ArtistLinks } from "../components/TrackList";
-import { Transport, Volume } from "../components/Transport";
+import { LikeIcon, Transport, Volume } from "../components/Transport";
 import { useActions, useAppState } from "../context";
 import { backdropUrl, coverCandidates } from "../cover";
+import { EASE_OUT } from "../easing";
+import { IS_MAC } from "../platform";
 import { artistNames, formatTime, languageName } from "../format";
 import { useActiveLyric } from "../hooks/useActiveLyric";
 import type { ConfigView, LyricsChoice, LyricsView, PlaybackStateView, Track, TranslateMode } from "../types";
 import { LyricsPanel } from "./LyricsPanel";
 import { LyricsPicker } from "./LyricsPicker";
-
-// macOS overlays the traffic lights on this header; the lights sit at x 20–72, centred on y 27.
-const IS_MAC = navigator.userAgent.includes("Mac OS X");
 
 interface NowPlayingViewProps {
   playback: PlaybackStateView;
@@ -84,7 +83,7 @@ export function NowPlayingView(props: NowPlayingViewProps) {
       initial={{ opacity: 0, y: 24 }}
       animate={{ opacity: 1, y: 0 }}
       exit={{ opacity: 0, y: 24 }}
-      transition={{ duration: 0.35, ease: [0.22, 1, 0.36, 1] }}
+      transition={{ duration: 0.35, ease: EASE_OUT }}
       className="absolute inset-0 z-20 overflow-hidden bg-bg text-ink"
     >
       <AnimatePresence mode="wait">
@@ -131,7 +130,7 @@ export function NowPlayingView(props: NowPlayingViewProps) {
               key={currentTrack?.video_id ?? "np-none"}
               initial={{ opacity: 0, scale: 0.92, y: 10 }}
               animate={{ opacity: 1, scale: 1, y: 0 }}
-              transition={{ duration: 0.4, ease: [0.22, 1, 0.36, 1] }}
+              transition={{ duration: 0.4, ease: EASE_OUT }}
               className="flex w-full max-w-[29rem] flex-col items-center text-center select-none"
             >
               <div
@@ -167,7 +166,7 @@ export function NowPlayingView(props: NowPlayingViewProps) {
                       isLiked ? "text-accent" : "text-ink-dim hover:text-ink"
                     }`}
                   >
-                    <Heart size={18} fill={isLiked ? "currentColor" : "none"} />
+                    <LikeIcon liked={isLiked} size={18} />
                   </button>
                 </Tip>
                 <div className="min-w-0 flex-1">

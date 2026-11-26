@@ -1,11 +1,25 @@
 import { memo, useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { ArrowDownToLine, Home, RotateCw, WifiOff } from "lucide-react";
+import { motion } from "motion/react";
 import { call } from "../api";
 import { useActions, useAppState } from "../context";
 import { SEARCH_PLAYLIST_ID, type PremiumView } from "../types";
 import { useMenu } from "./Menu";
 import { Thumbnail } from "./Thumbnail";
+
+/** The current item's fill: one element that slides to whichever item is current. Memoised: a
+ * `layoutId` element measures itself on every render, and the sidebar renders per download percent. */
+const NavHighlight = memo(function NavHighlight() {
+  return (
+    <motion.span
+      layoutId="nav-current"
+      aria-hidden
+      className="absolute inset-0 -z-10 rounded-xl bg-surface-2"
+      transition={{ type: "spring", stiffness: 520, damping: 40, mass: 0.8 }}
+    />
+  );
+});
 
 /** Where downloads play from, Premium audio, and tidying up after synced playlists. */
 function DownloadsSection() {
@@ -98,6 +112,7 @@ export const PlaylistNav = memo(function PlaylistNav({
         aria-current={home ? "page" : undefined}
         className="nav-item"
       >
+        {home && <NavHighlight />}
         <span className="flex h-7 w-7 flex-shrink-0 items-center justify-center rounded-md bg-surface-2">
           <Home size={14} />
         </span>
@@ -117,7 +132,7 @@ export const PlaylistNav = memo(function PlaylistNav({
       )}
       {loaded && shown.length === 0 && <p className="px-3 text-body text-ink-faint">No playlists yet.</p>}
 
-      <ul>
+      <ul className="stagger">
         {shown.map(({ p, i }) => (
           <li key={p.playlist_id} className="relative" onContextMenu={(e) => menu.show(e, menus.playlist(i))}>
             <button
@@ -125,6 +140,7 @@ export const PlaylistNav = memo(function PlaylistNav({
               aria-current={selected === i ? "page" : undefined}
               className="nav-item"
             >
+              {selected === i && <NavHighlight />}
               <Thumbnail srcs={[p.thumbnail]} className="h-7 w-7 flex-shrink-0 rounded-md" />
               <span className="min-w-0 flex-1 truncate">{p.title}</span>
               {downloads.synced.has(p.playlist_id) && (

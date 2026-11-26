@@ -290,7 +290,7 @@ export const TrackList = memo(function TrackList({ tracks, variant, onPlay, targ
   const onHover = useCallback((i: number) => prefetch(latest.current.targetOf(i)), [prefetch]);
 
   return (
-    <ul className="@container select-none" role="list">
+    <ul className="stagger @container select-none" role="list">
       {tracks.map((t, i) => {
         const isPlaying = Boolean(t.video_id) && t.video_id === currentTrackId;
         return (
