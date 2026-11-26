@@ -334,7 +334,11 @@ impl History {
     /// is one row, at the top, not three consecutive identical ones. That is
     /// what makes a cap of [`MAX_HISTORY_TRACKS`] describe a hundred *songs*
     /// rather than a hundred plays.
-    pub fn note_track(&mut self, track: crate::library::Track, playlist_id: Option<String>) -> bool {
+    pub fn note_track(
+        &mut self,
+        track: crate::library::Track,
+        playlist_id: Option<String>,
+    ) -> bool {
         let Some(video_id) = track.video_id.clone().filter(|v| !v.is_empty()) else {
             return false;
         };
@@ -601,7 +605,7 @@ mod tests {
     fn a_queue_waits_for_the_playlist_it_names() {
         let mut lib = library();
         assert!(matches!(
-            try_restore(&mut lib,&saved()),
+            try_restore(&mut lib, &saved()),
             RestoreOutcome::Pending
         ));
     }
@@ -615,12 +619,12 @@ mod tests {
         let mut lib = library();
         lib.apply_song_batch(0, None);
         assert!(matches!(
-            try_restore(&mut lib,&saved()),
+            try_restore(&mut lib, &saved()),
             RestoreOutcome::Pending
         ));
 
         lib.apply_song_batch(0, Some(vec![track("aaa")]));
-        let RestoreOutcome::Ready { queue, position } = try_restore(&mut lib,&saved()) else {
+        let RestoreOutcome::Ready { queue, position } = try_restore(&mut lib, &saved()) else {
             panic!("the retry should have restored it");
         };
         assert_eq!(queue, [(0, 0)]);
@@ -633,7 +637,7 @@ mod tests {
         let mut lib = library();
         lib.apply_song_batch(0, Some(Vec::new()));
         assert!(matches!(
-            try_restore(&mut lib,&saved()),
+            try_restore(&mut lib, &saved()),
             RestoreOutcome::Abandoned
         ));
     }
@@ -642,7 +646,7 @@ mod tests {
     fn a_queue_naming_a_playlist_that_is_gone_is_abandoned() {
         let mut lib = Library::new(Vec::new());
         assert!(matches!(
-            try_restore(&mut lib,&saved()),
+            try_restore(&mut lib, &saved()),
             RestoreOutcome::Abandoned
         ));
     }
@@ -669,7 +673,7 @@ mod tests {
             ],
             position: Some(1),
         };
-        let RestoreOutcome::Ready { queue, position } = try_restore(&mut lib,&saved) else {
+        let RestoreOutcome::Ready { queue, position } = try_restore(&mut lib, &saved) else {
             panic!("the resolvable entry should have survived");
         };
         assert_eq!(queue, [(0, 1)], "only the track that still exists");
@@ -705,7 +709,7 @@ mod tests {
             ],
             position: Some(2),
         };
-        let RestoreOutcome::Ready { queue, position } = try_restore(&mut lib,&saved) else {
+        let RestoreOutcome::Ready { queue, position } = try_restore(&mut lib, &saved) else {
             panic!("the resolvable entries should have survived");
         };
         assert_eq!(queue, [(0, 0), (0, 1)]);
@@ -721,7 +725,10 @@ mod tests {
         let radio = before.place_off_library(vec![track("r1"), track("r2")]);
         let queue = [(0, 0), radio[0], radio[1]];
         let state = build_queue_state(&before, &queue, Some(2)).expect("something to save");
-        assert!(state.entries[0].track.is_none(), "a library entry is looked up, not copied");
+        assert!(
+            state.entries[0].track.is_none(),
+            "a library entry is looked up, not copied"
+        );
         assert!(state.entries[1].track.is_some());
         let json = serde_json::to_string(&state).unwrap();
 
@@ -760,7 +767,10 @@ mod tests {
             ],
             position: Some(1),
         };
-        assert!(matches!(try_restore(&mut lib, &saved), RestoreOutcome::Pending));
+        assert!(matches!(
+            try_restore(&mut lib, &saved),
+            RestoreOutcome::Pending
+        ));
         assert_eq!(lib.find_playlist_index(Library::SEARCH_PLAYLIST_ID), None);
         lib.apply_song_batch(0, Some(vec![track("aaa")]));
         let RestoreOutcome::Ready { queue, .. } = try_restore(&mut lib, &saved) else {
@@ -773,7 +783,8 @@ mod tests {
     fn a_lyrics_file_written_with_stored_lyrics_still_loads() {
         // The shape a build of this branch wrote before lyrics moved to .lrc files.
         let old: LyricsOverrides =
-            serde_json::from_str(r#"{"choices":{"vid":5},"matched":{"vid":7},"records":{"7":{}}}"#).unwrap();
+            serde_json::from_str(r#"{"choices":{"vid":5},"matched":{"vid":7},"records":{"7":{}}}"#)
+                .unwrap();
         assert_eq!(old.get("vid"), Some(5));
     }
 
@@ -788,7 +799,10 @@ mod tests {
         lib.apply_song_batch(0, Some(vec![track("new")]));
         lib.apply_song_batch(1, None);
         lib.place_search_result(track("searched"));
-        let before = vec![(pl("PL2"), vec![track("kept")]), (pl("PL1"), vec![track("old")])];
+        let before = vec![
+            (pl("PL2"), vec![track("kept")]),
+            (pl("PL1"), vec![track("old")]),
+        ];
         let snap = library_snapshot(&lib, Some(before));
         let ids: Vec<(String, Vec<String>)> = snap
             .iter()

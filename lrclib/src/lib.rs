@@ -6,12 +6,12 @@
 //! [`LyricLine`]s and answers "which line is playing at time *t*".
 
 /* Not a style exemption: `clippy::large_futures` ICEs rather than reporting
-   anything -- "unexpected rigid alias in layout_of after normalization"
-   against `api_error`'s own opaque future, on rustc 1.100.0-nightly
-   (fb6531d55). The crash aborts the run, so it hides every other finding in
-   the crate behind it, and it only became visible once those findings were
-   cleared far enough for compilation to reach it. Revisit on a newer
-   toolchain; the lint is worth having back. */
+anything -- "unexpected rigid alias in layout_of after normalization"
+against `api_error`'s own opaque future, on rustc 1.100.0-nightly
+(fb6531d55). The crash aborts the run, so it hides every other finding in
+the crate behind it, and it only became visible once those findings were
+cleared far enough for compilation to reach it. Revisit on a newer
+toolchain; the lint is worth having back. */
 #![allow(clippy::large_futures)]
 
 pub mod api;

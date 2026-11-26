@@ -82,7 +82,8 @@ pub fn save(state: &AppState) {
     // of the saved one, and the library only the downloaded part of the real
     // one, so saving either would lose what wasn't downloaded.
     let offline = state.downloads.is_offline();
-    let state_to_save = persistence::queue_to_save(&library, player.queue(), player.queue_position());
+    let state_to_save =
+        persistence::queue_to_save(&library, player.queue(), player.queue_position());
     if !offline
         && let Some(queue) = state_to_save
         && let Err(e) = persistence::save_queue(&queue)

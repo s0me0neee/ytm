@@ -44,7 +44,9 @@ pub fn get_history(state: State<'_, AppState>) -> HistoryView {
 /// here four times a second while a track plays, and the video id is the same
 /// every time but the first.
 pub fn observe(app: &AppHandle, state: &AppState, playing_video: Option<&str>) {
-    let Some(video_id) = playing_video else { return };
+    let Some(video_id) = playing_video else {
+        return;
+    };
     // Read, but not yet written. Every `return` below this point is a
     // resolution that did not work -- the library still loading, a playlist
     // refetched out from under the position -- and claiming the id before
@@ -105,8 +107,12 @@ pub fn observe(app: &AppHandle, state: &AppState, playing_video: Option<&str>) {
     let history = std::sync::Arc::clone(&state.history);
     tauri::async_runtime::spawn_blocking(move || {
         // Re-read under the save lock: two of these can run out of order.
-        let Ok(_save) = crate::state::SAVE_LOCK.lock() else { return };
-        let Some(snapshot) = history.lock().ok().map(|h| h.clone()) else { return };
+        let Ok(_save) = crate::state::SAVE_LOCK.lock() else {
+            return;
+        };
+        let Some(snapshot) = history.lock().ok().map(|h| h.clone()) else {
+            return;
+        };
         if let Err(e) = persistence::save_history(&snapshot) {
             log::warn!("failed to save history: {e}");
         }

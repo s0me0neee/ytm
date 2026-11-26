@@ -120,14 +120,20 @@ fn refuse_offline(state: &AppState) -> Result<(), String> {
 /// rest just gain `reason`. Answers how many it started.
 fn start(state: &AppState, tracks: Vec<Track>, reason: &Reason) -> usize {
     let d = &state.downloads;
-    let overrides = state.lyrics_overrides.lock().ok().map_or_default(|o| o.clone());
+    let overrides = state
+        .lyrics_overrides
+        .lock()
+        .ok()
+        .map_or_default(|o| o.clone());
     let (Ok(mut index), Ok(mut progress)) = (d.index.lock(), d.progress.lock()) else {
         return 0;
     };
     let mut started = 0usize;
     let mut claimed = false;
     for track in tracks {
-        let Some(id) = track.video_id.clone().filter(|id| !id.is_empty()) else { continue };
+        let Some(id) = track.video_id.clone().filter(|id| !id.is_empty()) else {
+            continue;
+        };
         if index.claim(&id, reason) {
             claimed = true;
             continue;
@@ -135,7 +141,8 @@ fn start(state: &AppState, tracks: Vec<Track>, reason: &Reason) -> usize {
         if progress.contains_key(&id) {
             continue;
         }
-        d.downloader.start(track, reason.clone(), overrides.get(&id));
+        d.downloader
+            .start(track, reason.clone(), overrides.get(&id));
         progress.insert(id, 0.0);
         started = started.saturating_add(1);
     }
@@ -153,7 +160,9 @@ pub fn sync_playlist(app: &AppHandle, state: &AppState, pl: usize) {
         return;
     }
     let (id, songs) = {
-        let Ok(lib) = state.library.lock() else { return };
+        let Ok(lib) = state.library.lock() else {
+            return;
+        };
         if !lib.is_loaded(pl) || lib.has_failed(pl) {
             return;
         }
@@ -161,7 +170,9 @@ pub fn sync_playlist(app: &AppHandle, state: &AppState, pl: usize) {
         (p.playlist_id.clone(), lib.songs(pl).to_vec())
     };
     let plan = {
-        let Ok(mut index) = state.downloads.index.lock() else { return };
+        let Ok(mut index) = state.downloads.index.lock() else {
+            return;
+        };
         if !index.is_synced(&id) {
             return;
         }
@@ -219,7 +230,11 @@ fn handle(app: &AppHandle, state: &AppState, msg: DownloadMsg) {
             }
             (true, title)
         }
-        DownloadMsg::Failed { video_id, title, error } => {
+        DownloadMsg::Failed {
+            video_id,
+            title,
+            error,
+        } => {
             log::warn!("download: {title} failed: {error}");
             if let Ok(mut p) = d.progress.lock() {
                 p.remove(&video_id);
@@ -279,7 +294,11 @@ pub fn downloads_state(state: State<'_, AppState>) -> DownloadsView {
 }
 
 #[tauri::command]
-pub fn download_target(app: AppHandle, state: State<'_, AppState>, target: Target) -> Result<usize, String> {
+pub fn download_target(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    target: Target,
+) -> Result<usize, String> {
     refuse_offline(&state)?;
     let track = track_of(&state, target)?;
     let n = start(&state, vec![track], &Reason::Manual);
@@ -289,7 +308,11 @@ pub fn download_target(app: AppHandle, state: State<'_, AppState>, target: Targe
 
 /// A whole list at once — an album.
 #[tauri::command]
-pub fn download_tracks(app: AppHandle, state: State<'_, AppState>, tracks: Vec<Track>) -> Result<usize, String> {
+pub fn download_tracks(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    tracks: Vec<Track>,
+) -> Result<usize, String> {
     refuse_offline(&state)?;
     let n = start(&state, tracks, &Reason::Manual);
     changed(&app, &state);
@@ -298,9 +321,18 @@ pub fn download_tracks(app: AppHandle, state: State<'_, AppState>, tracks: Vec<T
 
 /// A playlist, once: later changes to it are not followed.
 #[tauri::command]
-pub fn download_playlist(app: AppHandle, state: State<'_, AppState>, index: usize) -> Result<usize, String> {
+pub fn download_playlist(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    index: usize,
+) -> Result<usize, String> {
     refuse_offline(&state)?;
-    let songs = state.library.lock().map_err(|e| e.to_string())?.songs(index).to_vec();
+    let songs = state
+        .library
+        .lock()
+        .map_err(|e| e.to_string())?
+        .songs(index)
+        .to_vec();
     let n = start(&state, songs, &Reason::Manual);
     changed(&app, &state);
     Ok(n)
@@ -309,7 +341,12 @@ pub fn download_playlist(app: AppHandle, state: State<'_, AppState>, index: usiz
 /// Keeps a playlist synced — everything in it downloaded now and as it
 /// changes — or stops. Stopping keeps what is already downloaded.
 #[tauri::command]
-pub fn set_playlist_synced(app: AppHandle, state: State<'_, AppState>, index: usize, on: bool) -> Result<(), String> {
+pub fn set_playlist_synced(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    index: usize,
+    on: bool,
+) -> Result<(), String> {
     refuse_offline(&state)?;
     let id = state
         .library
@@ -332,7 +369,9 @@ pub fn set_playlist_synced(app: AppHandle, state: State<'_, AppState>, index: us
 
 fn delete(app: &AppHandle, state: &AppState, ids: &[String]) {
     {
-        let Ok(mut index) = state.downloads.index.lock() else { return };
+        let Ok(mut index) = state.downloads.index.lock() else {
+            return;
+        };
         for id in ids {
             index.remove(id);
         }
@@ -356,10 +395,17 @@ pub fn delete_download(app: AppHandle, state: State<'_, AppState>, video_id: Str
 
 /// A playlist's downloads, and its sync with them.
 #[tauri::command]
-pub fn delete_playlist_downloads(app: AppHandle, state: State<'_, AppState>, index: usize) -> Result<usize, String> {
+pub fn delete_playlist_downloads(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    index: usize,
+) -> Result<usize, String> {
     let (id, songs) = {
         let lib = state.library.lock().map_err(|e| e.to_string())?;
-        let id = lib.playlist(index).map(|p| p.playlist_id.clone()).ok_or("no such playlist")?;
+        let id = lib
+            .playlist(index)
+            .map(|p| p.playlist_id.clone())
+            .ok_or("no such playlist")?;
         (id, lib.songs(index).to_vec())
     };
     let ids: Vec<String> = {
@@ -385,8 +431,16 @@ pub fn delete_orphans(app: AppHandle, state: State<'_, AppState>) -> Result<usiz
 
 /// Online, play downloaded songs from disk (`true`) or stream them anyway.
 #[tauri::command]
-pub fn set_play_downloads(app: AppHandle, state: State<'_, AppState>, on: bool) -> Result<(), String> {
-    state.player.lock().map_err(|e| e.to_string())?.set_play_downloads(on);
+pub fn set_play_downloads(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    on: bool,
+) -> Result<(), String> {
+    state
+        .player
+        .lock()
+        .map_err(|e| e.to_string())?
+        .set_play_downloads(on);
     let mut settings = persistence::load_settings();
     settings.play_downloads = on;
     persistence::save_settings(&settings).map_err(|e| e.to_string())?;

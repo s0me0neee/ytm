@@ -164,7 +164,9 @@ impl Downloads {
     /// so offline shows what was last seen online — a `c` choice included.
     /// Does nothing for a song that isn't downloaded.
     pub fn write_lyrics(&self, video_id: &str, lyrics: &crate::lyrics::TrackLyrics) {
-        let Some(download) = self.items.get(video_id) else { return };
+        let Some(download) = self.items.get(video_id) else {
+            return;
+        };
         if let Err(e) = write_lrc(&download.path, &StoredLyrics::from(lyrics)) {
             log::warn!("download: couldn't write the lyrics for {video_id}: {e}");
         }
@@ -194,7 +196,9 @@ impl Downloads {
         let mut plan = SyncPlan::default();
         let mut asked = HashSet::new();
         for track in songs {
-            let Some(id) = track.video_id.as_deref() else { continue };
+            let Some(id) = track.video_id.as_deref() else {
+                continue;
+            };
             match self.items.get_mut(id) {
                 Some(d) => {
                     d.playlists.insert(playlist_id.to_string());
@@ -204,7 +208,11 @@ impl Downloads {
             }
         }
         for (id, d) in &mut self.items {
-            if !ids.contains(id.as_str()) && d.playlists.remove(playlist_id) && !d.manual && d.playlists.is_empty() {
+            if !ids.contains(id.as_str())
+                && d.playlists.remove(playlist_id)
+                && !d.manual
+                && d.playlists.is_empty()
+            {
                 plan.orphans.push(id.clone());
             }
         }
@@ -240,9 +248,17 @@ fn clean(name: &str) -> String {
 #[must_use]
 pub fn target_stem(dir: &Path, track: &Track) -> Option<PathBuf> {
     let id = track.video_id.as_deref().filter(|id| !id.is_empty())?;
-    let artist = track.artists.first().map_or("Unknown Artist", |a| a.name.as_str());
+    let artist = track
+        .artists
+        .first()
+        .map_or("Unknown Artist", |a| a.name.as_str());
     let title = track.title.as_deref().unwrap_or(id);
-    Some(dir.join(format!("{} - {} [{}]", clean(artist), clean(title), clean(id))))
+    Some(dir.join(format!(
+        "{} - {} [{}]",
+        clean(artist),
+        clean(title),
+        clean(id)
+    )))
 }
 
 /// The folder a download's lyrics go in, beside the songs.
@@ -273,19 +289,27 @@ fn write_lrc(audio: &Path, lyrics: &StoredLyrics) -> std::io::Result<()> {
 pub fn cookies_txt(header: &str) -> String {
     let mut out = String::from("# Netscape HTTP Cookie File\n");
     for part in header.split(';') {
-        let Some((name, value)) = part.trim().split_once('=') else { continue };
+        let Some((name, value)) = part.trim().split_once('=') else {
+            continue;
+        };
         if name.is_empty() {
             continue;
         }
-        out.push_str(&format!(".youtube.com\tTRUE\t/\tTRUE\t0\t{name}\t{value}\n"));
+        out.push_str(&format!(
+            ".youtube.com\tTRUE\t/\tTRUE\t0\t{name}\t{value}\n"
+        ));
     }
     out
 }
 
 /// The signed-in session's cookie header, from `browser.json`.
 fn session_cookie() -> Option<String> {
-    let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(browser_json_path()).ok()?).ok()?;
-    json.get("cookie")?.as_str().map(str::to_string).filter(|c| !c.is_empty())
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(browser_json_path()).ok()?).ok()?;
+    json.get("cookie")?
+        .as_str()
+        .map(str::to_string)
+        .filter(|c| !c.is_empty())
 }
 
 fn has_ffmpeg() -> bool {
@@ -358,7 +382,11 @@ fn yt_dlp(
         "--print",
         "after_move:ytm-format %(format_id)s %(acodec)s %(abr)sk",
         "-f",
-        if jar.is_some() { PREMIUM_FORMATS } else { ANONYMOUS_FORMATS },
+        if jar.is_some() {
+            PREMIUM_FORMATS
+        } else {
+            ANONYMOUS_FORMATS
+        },
         "-o",
         &template,
     ]);
@@ -399,7 +427,10 @@ fn yt_dlp(
     });
     let (mut path, mut format) = (None, String::new());
     if let Some(out) = child.stdout.take() {
-        for line in BufReader::new(out).lines().map_while(std::result::Result::ok) {
+        for line in BufReader::new(out)
+            .lines()
+            .map_while(std::result::Result::ok)
+        {
             if let Some(pct) = line.strip_prefix("ytm-progress ") {
                 if let Ok(p) = pct.trim().trim_end_matches('%').parse::<f32>() {
                     progress(p);
@@ -428,14 +459,21 @@ fn yt_dlp(
 
 /// A download's progress, or its end.
 pub enum DownloadMsg {
-    Progress { video_id: String, percent: f32 },
+    Progress {
+        video_id: String,
+        percent: f32,
+    },
     /// The file is written, and its lyrics with it in `lyrics/` where lrclib had any.
     Done {
         video_id: String,
         download: Box<Download>,
         reason: Reason,
     },
-    Failed { video_id: String, title: String, error: String },
+    Failed {
+        video_id: String,
+        title: String,
+        error: String,
+    },
 }
 
 /// Runs downloads in the background, [`PARALLEL`] at a time.
@@ -479,7 +517,9 @@ impl Downloader {
     pub fn start(&self, track: Track, reason: Reason, lyrics_override: Option<u64>) {
         let this = self.clone();
         self.handle.spawn(async move {
-            let Ok(_slot) = this.slots.clone().acquire_owned().await else { return };
+            let Ok(_slot) = this.slots.clone().acquire_owned().await else {
+                return;
+            };
             let video_id = track.video_id.clone().unwrap_or_default();
             let title = track.title.clone().unwrap_or_default();
             let fetched = {
@@ -493,12 +533,21 @@ impl Downloader {
                 Ok(f) => f,
                 Err(error) => {
                     log::warn!("download: {video_id} failed: {error}");
-                    let _ = this.tx.send(DownloadMsg::Failed { video_id, title, error });
+                    let _ = this.tx.send(DownloadMsg::Failed {
+                        video_id,
+                        title,
+                        error,
+                    });
                     return;
                 }
             };
-            this.lyrics_for(&track, lyrics_override, &fetched.path).await;
-            log::info!("download: {video_id} → {} ({})", fetched.path.display(), fetched.format);
+            this.lyrics_for(&track, lyrics_override, &fetched.path)
+                .await;
+            log::info!(
+                "download: {video_id} → {} ({})",
+                fetched.path.display(),
+                fetched.format
+            );
             let download = Download {
                 track,
                 path: fetched.path,
@@ -516,7 +565,10 @@ impl Downloader {
 
     /// Signed in first while that still works, then anonymously.
     fn fetch(&self, track: &Track) -> std::result::Result<Fetched, String> {
-        let video_id = track.video_id.as_deref().ok_or("the track has no video id")?;
+        let video_id = track
+            .video_id
+            .as_deref()
+            .ok_or("the track has no video id")?;
         let stem = target_stem(&self.dir, track).ok_or("the track has no video id")?;
         if let Some(parent) = stem.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
@@ -539,7 +591,9 @@ impl Downloader {
             match yt_dlp(video_id, &stem, Some(&cookies), &mut report) {
                 Ok(f) => return Ok(f),
                 Err(e) => {
-                    log::warn!("download: signed-in formats unavailable ({e}) — anonymous for the rest of this session");
+                    log::warn!(
+                        "download: signed-in formats unavailable ({e}) — anonymous for the rest of this session"
+                    );
                     self.premium.store(false, Ordering::Relaxed);
                 }
             }
@@ -549,7 +603,9 @@ impl Downloader {
 
     /// Writes the song's lyrics into `lyrics/`, where lrclib has any.
     async fn lyrics_for(&self, track: &Track, override_id: Option<u64>, audio: &Path) {
-        let Some(query) = LyricsQuery::from_track(track) else { return };
+        let Some(query) = LyricsQuery::from_track(track) else {
+            return;
+        };
         let found = match self.lyrics.best_for(&query, override_id).await {
             Ok(Some(found)) => found,
             Ok(None) => return,
@@ -559,7 +615,10 @@ impl Downloader {
             }
         };
         if let Err(e) = write_lrc(audio, &StoredLyrics::from(&found)) {
-            log::warn!("download: couldn't write the lyrics for {}: {e}", audio.display());
+            log::warn!(
+                "download: couldn't write the lyrics for {}: {e}",
+                audio.display()
+            );
         }
     }
 }
@@ -576,7 +635,11 @@ pub fn offline_library(snapshot: Vec<(Playlist, Vec<Track>)>, downloads: &Downlo
         .map(|(p, songs)| {
             let songs: Vec<Track> = songs
                 .into_iter()
-                .filter(|t| t.video_id.as_deref().is_some_and(|id| downloads.file(id).is_some()))
+                .filter(|t| {
+                    t.video_id
+                        .as_deref()
+                        .is_some_and(|id| downloads.file(id).is_some())
+                })
                 .collect();
             (p, songs)
         })
@@ -588,7 +651,12 @@ pub fn offline_library(snapshot: Vec<(Playlist, Vec<Track>)>, downloads: &Downlo
         .filter(|(id, _)| downloads.file(id).is_some())
         .map(|(_, d)| d.track.clone())
         .collect();
-    all.sort_by_cached_key(|t| (t.artist_names().to_lowercase(), t.title.clone().unwrap_or_default().to_lowercase()));
+    all.sort_by_cached_key(|t| {
+        (
+            t.artist_names().to_lowercase(),
+            t.title.clone().unwrap_or_default().to_lowercase(),
+        )
+    });
 
     let mut playlists: Vec<Playlist> = kept.iter().map(|(p, _)| p.clone()).collect();
     playlists.push(Playlist {
@@ -670,14 +738,25 @@ mod tests {
             kind: crate::lyrics::LyricsKind::Plain(vec!["la".into()]),
         };
         let mut d = Downloads::default();
-        d.insert("a".into(), download(&track("a", "T", "A", None), audio.clone()), &Reason::Manual);
+        d.insert(
+            "a".into(),
+            download(&track("a", "T", "A", None), audio.clone()),
+            &Reason::Manual,
+        );
         d.write_lyrics("a", &lyrics);
-        assert_eq!(d.lyrics("a").map(|l| l.id), Some(9), "the app reads back what it wrote");
+        assert_eq!(
+            d.lyrics("a").map(|l| l.id),
+            Some(9),
+            "the app reads back what it wrote"
+        );
         let lrc = lyrics_path(&audio).unwrap();
         assert!(lrc.is_file());
         d.remove("a");
         assert!(!audio.exists() && !lrc.exists());
-        assert!(dir.path().join(LYRICS_DIR).is_dir(), "other songs' lyrics live there too");
+        assert!(
+            dir.path().join(LYRICS_DIR).is_dir(),
+            "other songs' lyrics live there too"
+        );
     }
 
     #[test]
@@ -701,14 +780,26 @@ mod tests {
     #[test]
     fn a_synced_playlist_asks_for_what_it_lacks_and_lets_go_of_what_it_lost() {
         let mut d = Downloads::default();
-        let (a, b, c) = (track("a", "A", "X", None), track("b", "B", "X", None), track("c", "C", "X", None));
-        d.insert("a".into(), download(&a, "/m/a".into()), &Reason::Playlist("PL".into()));
+        let (a, b, c) = (
+            track("a", "A", "X", None),
+            track("b", "B", "X", None),
+            track("c", "C", "X", None),
+        );
+        d.insert(
+            "a".into(),
+            download(&a, "/m/a".into()),
+            &Reason::Playlist("PL".into()),
+        );
         d.insert("b".into(), download(&b, "/m/b".into()), &Reason::Manual);
         d.items.get_mut("b").unwrap().playlists.insert("PL".into());
 
         // The playlist now holds only c.
         let plan = d.sync("PL", &[c.clone(), c]);
-        let wanted: Vec<_> = plan.wanted.iter().filter_map(|t| t.video_id.clone()).collect();
+        let wanted: Vec<_> = plan
+            .wanted
+            .iter()
+            .filter_map(|t| t.video_id.clone())
+            .collect();
         assert_eq!(wanted, ["c"], "asked for once");
         // a was only there for the playlist; b was asked for by itself.
         assert_eq!(plan.orphans, ["a"]);
@@ -719,7 +810,11 @@ mod tests {
     fn a_second_reason_to_keep_a_song_adds_to_the_first() {
         let mut d = Downloads::default();
         let a = track("a", "A", "X", None);
-        d.insert("a".into(), download(&a, "/m/a".into()), &Reason::Playlist("P1".into()));
+        d.insert(
+            "a".into(),
+            download(&a, "/m/a".into()),
+            &Reason::Playlist("P1".into()),
+        );
         d.insert("a".into(), download(&a, "/m/a".into()), &Reason::Manual);
         assert!(d.items["a"].manual);
         assert!(d.items["a"].playlists.contains("P1"));
@@ -734,13 +829,27 @@ mod tests {
         let (a, b) = (track("a", "A", "X", None), track("b", "B", "X", None));
         d.insert("a".into(), download(&a, file), &Reason::Manual);
         // Indexed, but its file has gone.
-        d.insert("b".into(), download(&b, dir.path().join("b.opus")), &Reason::Manual);
-        let pl = |id: &str| Playlist { playlist_id: id.into(), title: id.into(), count: None };
-        let lib = offline_library(vec![(pl("P1"), vec![a, b.clone()]), (pl("P2"), vec![b])], &d);
+        d.insert(
+            "b".into(),
+            download(&b, dir.path().join("b.opus")),
+            &Reason::Manual,
+        );
+        let pl = |id: &str| Playlist {
+            playlist_id: id.into(),
+            title: id.into(),
+            count: None,
+        };
+        let lib = offline_library(
+            vec![(pl("P1"), vec![a, b.clone()]), (pl("P2"), vec![b])],
+            &d,
+        );
         // P2 had nothing downloaded and is gone; Downloads comes last.
         assert_eq!(lib.len(), 2);
         assert_eq!(lib.songs(0).len(), 1);
-        assert_eq!(lib.playlist(1).map(|p| p.playlist_id.as_str()), Some(DOWNLOADS_PLAYLIST_ID));
+        assert_eq!(
+            lib.playlist(1).map(|p| p.playlist_id.as_str()),
+            Some(DOWNLOADS_PLAYLIST_ID)
+        );
         assert_eq!(lib.songs(1).len(), 1);
     }
 }

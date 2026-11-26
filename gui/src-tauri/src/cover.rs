@@ -129,10 +129,17 @@ fn pause_for(strikes: u32) -> Duration {
 fn strike(retry_after: Option<Duration>) {
     let Ok(mut g) = gate().lock() else { return };
     g.strikes = g.strikes.saturating_add(1);
-    let pause = retry_after.unwrap_or_else(|| pause_for(g.strikes)).min(MAX_PAUSE);
-    let Some(until) = Instant::now().checked_add(pause) else { return };
+    let pause = retry_after
+        .unwrap_or_else(|| pause_for(g.strikes))
+        .min(MAX_PAUSE);
+    let Some(until) = Instant::now().checked_add(pause) else {
+        return;
+    };
     g.until = Some(g.until.map_or(until, |t| t.max(until)));
-    log::info!("cover: rate limited ({} in a row) — pausing all covers for {pause:?}", g.strikes);
+    log::info!(
+        "cover: rate limited ({} in a row) — pausing all covers for {pause:?}",
+        g.strikes
+    );
 }
 
 fn all_clear() {
@@ -146,9 +153,12 @@ fn all_clear() {
 
 // One lock per URL being fetched, so parallel requests for it wait and then hit the cache.
 fn in_flight(url: &str) -> Arc<tokio::sync::Mutex<()>> {
-    static IN_FLIGHT: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    static IN_FLIGHT: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+        OnceLock::new();
     let map = IN_FLIGHT.get_or_init(Mutex::default);
-    let Ok(mut map) = map.lock() else { return Arc::default() };
+    let Ok(mut map) = map.lock() else {
+        return Arc::default();
+    };
     map.retain(|_, lock| Arc::strong_count(lock) > 1);
     Arc::clone(map.entry(url.to_string()).or_default())
 }
@@ -167,7 +177,9 @@ fn remember(url: &str, bytes: Arc<Vec<u8>>) {
     }
     c.total = c.total.saturating_add(size);
     while c.total > MAX_CACHED_BYTES {
-        let Some(old) = c.order.pop_front() else { break };
+        let Some(old) = c.order.pop_front() else {
+            break;
+        };
         if let Some(gone) = c.bytes.remove(&old) {
             c.total = c.total.saturating_sub(gone.len());
         }
@@ -177,18 +189,35 @@ fn remember(url: &str, bytes: Arc<Vec<u8>>) {
 /// The cover URL a `cover://` request names — `convertFileSrc` percent-encodes it into the path.
 fn target(request: &Request<Vec<u8>>) -> Option<String> {
     let path = request.uri().path().trim_start_matches('/');
-    let raw = percent_encoding::percent_decode_str(path).decode_utf8().ok()?;
+    let raw = percent_encoding::percent_decode_str(path)
+        .decode_utf8()
+        .ok()?;
     // Parsed, not split: a `#` or `\` would otherwise hide the real host from the check.
     let url = Url::parse(&raw).ok()?;
     let host = url.host_str()?;
-    (url.scheme() == "https" && ALLOWED_HOST_SUFFIXES.iter().any(|s| host.ends_with(s))).then(|| url.to_string())
+    (url.scheme() == "https" && ALLOWED_HOST_SUFFIXES.iter().any(|s| host.ends_with(s)))
+        .then(|| url.to_string())
 }
 
 const fn content_type(bytes: &[u8]) -> Option<&'static str> {
     match bytes {
         [0xFF, 0xD8, .., 0xFF, 0xD9] => Some("image/jpeg"),
         [0x89, b'P', b'N', b'G', ..] => Some("image/png"),
-        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Some("image/webp"),
+        [
+            b'R',
+            b'I',
+            b'F',
+            b'F',
+            _,
+            _,
+            _,
+            _,
+            b'W',
+            b'E',
+            b'B',
+            b'P',
+            ..,
+        ] => Some("image/webp"),
         _ => None,
     }
 }
@@ -221,10 +250,17 @@ async fn fetch(url: &str) -> Result<Arc<Vec<u8>>, FetchError> {
         // lane's request could use the moment the pause ends.
         pass_gate().await;
         last = {
-            let _permit = lane(large).acquire().await.map_err(|e| FetchError::Other(e.to_string()))?;
+            let _permit = lane(large)
+                .acquire()
+                .await
+                .map_err(|e| FetchError::Other(e.to_string()))?;
             // While recovering, one request at a time across both lanes -- the
             // probe that tells us the limit has lifted.
-            let _probe = if recovering() { probe().acquire().await.ok() } else { None };
+            let _probe = if recovering() {
+                probe().acquire().await.ok()
+            } else {
+                None
+            };
             // The pause may have been extended while queued for the permit.
             pass_gate().await;
             fetch_image(url).await
@@ -274,7 +310,9 @@ pub fn handle(request: &Request<Vec<u8>>, responder: UriSchemeResponder) {
                 .header("Cache-Control", "max-age=86400")
                 .body(bytes.to_vec())
                 .unwrap_or_else(|_| status_only(StatusCode::INTERNAL_SERVER_ERROR)),
-            Err(FetchError::Status(code)) => status_only(StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY)),
+            Err(FetchError::Status(code)) => {
+                status_only(StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY))
+            }
             Err(FetchError::RateLimited(_)) => status_only(StatusCode::TOO_MANY_REQUESTS),
             Err(FetchError::Other(e)) => {
                 log::debug!("cover: {url} failed ({e})");
@@ -297,8 +335,14 @@ mod tests {
     fn a_cover_url_is_read_back_out_of_the_path() {
         let encoded = "https%3A%2F%2Fyt3.googleusercontent.com%2Fabc%3Dw120-h120-l90-rj";
         let want = Some("https://yt3.googleusercontent.com/abc=w120-h120-l90-rj".to_string());
-        assert_eq!(target(&request(&format!("cover://localhost/{encoded}"))), want);
-        assert_eq!(target(&request(&format!("http://cover.localhost/{encoded}"))), want);
+        assert_eq!(
+            target(&request(&format!("cover://localhost/{encoded}"))),
+            want
+        );
+        assert_eq!(
+            target(&request(&format!("http://cover.localhost/{encoded}"))),
+            want
+        );
     }
 
     #[test]
@@ -323,10 +367,18 @@ mod tests {
     fn a_now_playing_cover_rides_the_large_lane_and_a_row_does_not() {
         assert!(is_large("https://i.ytimg.com/vi/x/maxresdefault.jpg"));
         assert!(is_large("https://i.ytimg.com/vi/x/sddefault.jpg"));
-        assert!(is_large("https://lh3.googleusercontent.com/abc=w1200-h1200-l90-rj"));
-        assert!(!is_large("https://lh3.googleusercontent.com/abc=w120-h120-l90-rj"));
-        assert!(!is_large("https://lh3.googleusercontent.com/abc=w320-h320-l90-rj"));
-        assert!(!is_large("https://i.ytimg.com/vi/x/hqdefault.jpg?sqp=abc=w9999"));
+        assert!(is_large(
+            "https://lh3.googleusercontent.com/abc=w1200-h1200-l90-rj"
+        ));
+        assert!(!is_large(
+            "https://lh3.googleusercontent.com/abc=w120-h120-l90-rj"
+        ));
+        assert!(!is_large(
+            "https://lh3.googleusercontent.com/abc=w320-h320-l90-rj"
+        ));
+        assert!(!is_large(
+            "https://i.ytimg.com/vi/x/hqdefault.jpg?sqp=abc=w9999"
+        ));
         assert!(!is_large("https://yt3.ggpht.com/abc"));
     }
 
@@ -346,7 +398,12 @@ mod tests {
         }
         let (total, entries, order, newest) = {
             let c = cache().lock().unwrap();
-            (c.total, c.bytes.len(), c.order.len(), c.bytes.contains_key("test://big/7"))
+            (
+                c.total,
+                c.bytes.len(),
+                c.order.len(),
+                c.bytes.contains_key("test://big/7"),
+            )
         };
         assert!(total <= MAX_CACHED_BYTES, "{total} bytes held");
         assert_eq!(entries, order);
@@ -355,7 +412,10 @@ mod tests {
 
     #[test]
     fn a_truncated_jpeg_is_not_an_image() {
-        assert_eq!(content_type(&[0xFF, 0xD8, 0x00, 0xFF, 0xD9]), Some("image/jpeg"));
+        assert_eq!(
+            content_type(&[0xFF, 0xD8, 0x00, 0xFF, 0xD9]),
+            Some("image/jpeg")
+        );
         assert_eq!(content_type(&[0xFF, 0xD8, 0x00, 0x12]), None);
         assert_eq!(content_type(b"<html>429</html>"), None);
     }

@@ -407,9 +407,7 @@ pub async fn translate(lines: &[String], to: &str, ai: &Ai) -> Result<Vec<String
     let done = place(json_object(text), &order)?;
     Ok(lines
         .iter()
-        .map(|line| {
-            seen.get(line.trim()).map_or_default(|i| done[*i].clone())
-        })
+        .map(|line| seen.get(line.trim()).map_or_default(|i| done[*i].clone()))
         .collect())
 }
 
@@ -609,7 +607,10 @@ mod tests {
         // ceiling, so this also proves the ceiling side of the clamp.
         assert_eq!(max_tokens_for(200, Provider::Anthropic), 32000);
         // Under the ceiling: the floor doesn't clip it.
-        assert_eq!(max_tokens_for(60, Provider::Anthropic), 60 * TOKENS_PER_LINE);
+        assert_eq!(
+            max_tokens_for(60, Provider::Anthropic),
+            60 * TOKENS_PER_LINE
+        );
     }
 
     #[test]

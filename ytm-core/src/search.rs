@@ -122,12 +122,21 @@ pub(crate) fn links(runs: Option<&Value>) -> (Vec<ytmusicapi::Artist>, Option<St
     let mut artists = Vec::new();
     let mut album = None;
     for run in runs.and_then(Value::as_array).into_iter().flatten() {
-        let Some(id) = first_str(run, "browseId") else { continue };
-        let name = run.get("text").and_then(Value::as_str).unwrap_or_default().trim();
+        let Some(id) = first_str(run, "browseId") else {
+            continue;
+        };
+        let name = run
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
         if id.starts_with("MPRE") {
             album = Some(id);
         } else if id.starts_with("UC") && !name.is_empty() {
-            artists.push(ytmusicapi::Artist { name: name.to_string(), id: Some(id) });
+            artists.push(ytmusicapi::Artist {
+                name: name.to_string(),
+                id: Some(id),
+            });
         }
     }
     (artists, album)
@@ -393,7 +402,11 @@ async fn run_cards(yt: &YTMusicClient, query: &str, params: &str) -> Result<Vec<
     let response = yt.send_request("search", body).await?;
     let mut rows = Vec::new();
     find_all(&response, "musicResponsiveListItemRenderer", &mut rows);
-    Ok(rows.into_iter().filter_map(list_card).take(PER_FILTER).collect())
+    Ok(rows
+        .into_iter()
+        .filter_map(list_card)
+        .take(PER_FILTER)
+        .collect())
 }
 
 /// Songs, videos, albums and artists, sent together; one failing costs only its own section.
@@ -468,7 +481,11 @@ fn suggested_song(item: &Value) -> Option<SearchResult> {
             .and_then(|byline| byline.split('•').nth(1))
             .map_or_default(|a| a.trim().to_string())
     } else {
-        artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")
+        artists
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
     };
     Some(SearchResult {
         video_id,
@@ -490,13 +507,21 @@ fn parse_suggestions(response: &Value) -> Suggestions {
     find_all(response, "searchSuggestionRenderer", &mut texts);
     let queries = texts
         .iter()
-        .filter_map(|s| s.get("navigationEndpoint")?.get("searchEndpoint")?.get("query")?.as_str())
+        .filter_map(|s| {
+            s.get("navigationEndpoint")?
+                .get("searchEndpoint")?
+                .get("query")?
+                .as_str()
+        })
         .map(str::to_string)
         .collect();
 
     let mut rows = Vec::new();
     find_all(response, "musicResponsiveListItemRenderer", &mut rows);
-    let mut out = Suggestions { queries, ..Suggestions::default() };
+    let mut out = Suggestions {
+        queries,
+        ..Suggestions::default()
+    };
     for row in rows {
         if let Some(card) = list_card(row) {
             out.cards.push(card);
@@ -513,7 +538,9 @@ pub async fn suggestions(yt: &YTMusicClient, input: &str) -> Result<Suggestions>
     if input.is_empty() {
         return Ok(Suggestions::default());
     }
-    let response = yt.send_request("music/get_search_suggestions", json!({ "input": input })).await?;
+    let response = yt
+        .send_request("music/get_search_suggestions", json!({ "input": input }))
+        .await?;
     Ok(parse_suggestions(&response))
 }
 
@@ -537,7 +564,11 @@ pub async fn unlike(yt: &YTMusicClient, video_id: &str) -> Result<()> {
 }
 
 /// Removes one row of a playlist, named by its `set_video_id`.
-pub async fn remove_from_playlist(yt: &YTMusicClient, playlist_id: &str, track: &Track) -> Result<()> {
+pub async fn remove_from_playlist(
+    yt: &YTMusicClient,
+    playlist_id: &str,
+    track: &Track,
+) -> Result<()> {
     let row = ytmusicapi::PlaylistTrack {
         video_id: track.video_id.clone(),
         title: track.title.clone(),
@@ -572,7 +603,10 @@ impl SearchPage {
         let mut out = Vec::new();
         if let Some(artist) = self.artists.first() {
             let name = normalise(&artist.title);
-            if q.chars().count() >= 3 && !name.is_empty() && (name.contains(&q) || q.contains(&name)) {
+            if q.chars().count() >= 3
+                && !name.is_empty()
+                && (name.contains(&q) || q.contains(&name))
+            {
                 out.push(artist.clone());
             }
         }
@@ -589,18 +623,32 @@ impl SearchPage {
 
 /// Lowercase letters and digits alone, so "weeknd" finds "The Weeknd" and "acdc" finds "AC/DC".
 fn normalise(text: &str) -> String {
-    text.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect()
+    text.to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect()
 }
 
 /// A change to the user's library.
 #[derive(Debug, Clone)]
 pub enum Edit {
     /// An empty `playlist_id` is Liked Music, which is the like button rather than a playlist.
-    Add { playlist_id: String, video_id: String },
-    Unlike { video_id: String },
-    Remove { playlist_id: String, track: Track },
+    Add {
+        playlist_id: String,
+        video_id: String,
+    },
+    Unlike {
+        video_id: String,
+    },
+    Remove {
+        playlist_id: String,
+        track: Track,
+    },
     /// A private playlist, with `video_id` in it when given.
-    Create { title: String, video_id: Option<String> },
+    Create {
+        title: String,
+        video_id: Option<String>,
+    },
 }
 
 /// One [`Edit`], with what the caller needs to act on its answer.
@@ -660,8 +708,14 @@ pub fn spawn_suggestions(
 
 async fn run_edit(yt: &YTMusicClient, edit: &Edit) -> Result<Option<String>> {
     match edit {
-        Edit::Add { playlist_id, video_id } if playlist_id.is_empty() => like(yt, video_id).await?,
-        Edit::Add { playlist_id, video_id } => add_to_playlist(yt, playlist_id, video_id).await?,
+        Edit::Add {
+            playlist_id,
+            video_id,
+        } if playlist_id.is_empty() => like(yt, video_id).await?,
+        Edit::Add {
+            playlist_id,
+            video_id,
+        } => add_to_playlist(yt, playlist_id, video_id).await?,
         Edit::Unlike { video_id } => unlike(yt, video_id).await?,
         Edit::Remove { playlist_id, track } => remove_from_playlist(yt, playlist_id, track).await?,
         Edit::Create { title, video_id } => {
@@ -682,9 +736,20 @@ pub fn spawn_edit(
     tx: Sender<SearchMsg>,
 ) {
     handle.spawn(async move {
-        let EditRequest { edit, playlist, title, where_to } = request;
+        let EditRequest {
+            edit,
+            playlist,
+            title,
+            where_to,
+        } = request;
         let result = run_edit(&yt, &edit).await.map_err(|e| e.to_string());
-        let _ = tx.send(SearchMsg::Edited { edit, playlist, title, where_to, result });
+        let _ = tx.send(SearchMsg::Edited {
+            edit,
+            playlist,
+            title,
+            where_to,
+            result,
+        });
     });
 }
 
@@ -775,17 +840,30 @@ mod tests {
         let s = parse_suggestions(&response);
         assert_eq!(s.queries, ["the weeknd", "the weeknd the hills"]);
         assert_eq!(s.cards.len(), 1);
-        assert_eq!((s.cards[0].id.as_str(), s.cards[0].subtitle.as_str()), ("UCweeknd", "238M monthly audience"));
+        assert_eq!(
+            (s.cards[0].id.as_str(), s.cards[0].subtitle.as_str()),
+            ("UCweeknd", "238M monthly audience")
+        );
         assert_eq!(s.songs.len(), 1);
         let song = &s.songs[0];
-        assert_eq!((song.title.as_str(), song.artist.as_str()), ("The Hills", "The Weeknd"));
-        assert_eq!((song.album.as_str(), song.album_id.as_deref()), ("Beauty Behind The Madness", Some("MPREbbtm")));
+        assert_eq!(
+            (song.title.as_str(), song.artist.as_str()),
+            ("The Hills", "The Weeknd")
+        );
+        assert_eq!(
+            (song.album.as_str(), song.album_id.as_deref()),
+            ("Beauty Behind The Madness", Some("MPREbbtm"))
+        );
     }
 
     #[test]
     fn an_album_row_keeps_its_byline_and_an_unknown_page_is_dropped() {
-        let album = browse_row("MPREstarboy", "Starboy", &json!([
-            { "text": "Album" }, { "text": " • " }, { "text": "The Weeknd" }, { "text": " • " }, { "text": "2016" } ]));
+        let album = browse_row(
+            "MPREstarboy",
+            "Starboy",
+            &json!([
+            { "text": "Album" }, { "text": " • " }, { "text": "The Weeknd" }, { "text": " • " }, { "text": "2016" } ]),
+        );
         let card = list_card(&album["musicResponsiveListItemRenderer"]).unwrap();
         assert_eq!(card.kind, crate::browse::CardKind::Album);
         assert_eq!(card.subtitle, "Album • The Weeknd • 2016");
@@ -882,7 +960,13 @@ mod tests {
     use crate::browse::CardKind;
 
     fn card(kind: CardKind, title: &str) -> Card {
-        Card { kind, id: format!("id-{title}"), title: title.to_string(), subtitle: String::new(), thumbnail: None }
+        Card {
+            kind,
+            id: format!("id-{title}"),
+            title: title.to_string(),
+            subtitle: String::new(),
+            thumbnail: None,
+        }
     }
 
     fn page(artists: &[&str], albums: &[&str]) -> SearchPage {
@@ -903,13 +987,19 @@ mod tests {
         let p = page(&["AC/DC"], &[]);
         assert_eq!(titles(&p.named("ac dc")), ["AC/DC"]);
         assert_eq!(titles(&p.named("acdc thunderstruck")), ["AC/DC"]);
-        assert_eq!(titles(&page(&["The Weeknd"], &[]).named("weeknd")), ["The Weeknd"]);
+        assert_eq!(
+            titles(&page(&["The Weeknd"], &[]).named("weeknd")),
+            ["The Weeknd"]
+        );
         assert_eq!(titles(&p.named("thunderstruck")), Vec::<String>::new());
     }
 
     #[test]
     fn a_short_query_names_no_artist() {
-        assert_eq!(titles(&page(&["Abba"], &[]).named("ab")), Vec::<String>::new());
+        assert_eq!(
+            titles(&page(&["Abba"], &[]).named("ab")),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
@@ -924,13 +1014,28 @@ mod tests {
     #[tokio::test]
     #[ignore = "network + a set-up session"]
     async fn live_a_search_page_finds_every_kind_and_suggests() {
-        let yt = crate::Session::new().expect("session").build_client().expect("client");
+        let yt = crate::Session::new()
+            .expect("session")
+            .build_client()
+            .expect("client");
         let page = search_page(&yt, "the weeknd").await.expect("searched");
         assert!(!page.songs.is_empty() && !page.videos.is_empty());
-        assert!(page.artists.iter().any(|a| a.title == "The Weeknd"), "{:?}", page.artists);
-        assert!(page.albums.iter().all(|a| a.kind == crate::browse::CardKind::Album));
+        assert!(
+            page.artists.iter().any(|a| a.title == "The Weeknd"),
+            "{:?}",
+            page.artists
+        );
+        assert!(
+            page.albums
+                .iter()
+                .all(|a| a.kind == crate::browse::CardKind::Album)
+        );
         let s = suggestions(&yt, "the weekn").await.expect("suggested");
-        assert!(s.queries.iter().any(|q| q == "the weeknd"), "{:?}", s.queries);
+        assert!(
+            s.queries.iter().any(|q| q == "the weeknd"),
+            "{:?}",
+            s.queries
+        );
     }
 
     /// `cargo test -p ytm-core search -- --ignored --nocapture`
@@ -979,8 +1084,10 @@ mod tests {
     #[test]
     fn a_rows_links_carry_artist_and_album_ids() {
         let mut item = row("MUSIC_VIDEO_TYPE_ATV", "Get Lucky", "");
-        let link = |text: &str, id: &str| json!({ "text": text,
-            "navigationEndpoint": { "browseEndpoint": { "browseId": id } } });
+        let link = |text: &str, id: &str| {
+            json!({ "text": text,
+            "navigationEndpoint": { "browseEndpoint": { "browseId": id } } })
+        };
         item["musicResponsiveListItemRenderer"]["flexColumns"][1] = json!({
             "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [
                 link("Daft Punk", "UCdaft"), { "text": " & " }, link("Nile Rodgers", "UCnile"),

@@ -125,7 +125,9 @@ async fn api_error(resp: reqwest::Response) -> LrcError {
     };
 
     match resp.text().await {
-        Ok(body) => serde_json::from_str::<ApiErrorBody>(&body).map_or_else(|_| opaque(), Into::into),
+        Ok(body) => {
+            serde_json::from_str::<ApiErrorBody>(&body).map_or_else(|_| opaque(), Into::into)
+        }
         Err(_) => opaque(),
     }
 }

@@ -80,7 +80,9 @@ fn first<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
 }
 
 async fn browse(yt: &YTMusicClient, browse_id: &str) -> Result<Value> {
-    Ok(yt.send_request("browse", json!({ "browseId": browse_id })).await?)
+    Ok(yt
+        .send_request("browse", json!({ "browseId": browse_id }))
+        .await?)
 }
 
 pub async fn album(yt: &YTMusicClient, browse_id: &str) -> Result<AlbumPage> {
@@ -94,10 +96,15 @@ fn parse_album(response: &Value, browse_id: &str) -> Result<AlbumPage> {
     let subtitle = text(header.get("subtitle"));
     let mut parts = subtitle.split('•').map(str::trim);
     let kind = parts.next().unwrap_or("Album").to_string();
-    let year = parts.find(|p| p.len() == 4 && p.chars().all(|c| c.is_ascii_digit())).map(str::to_string);
+    let year = parts
+        .find(|p| p.len() == 4 && p.chars().all(|c| c.is_ascii_digit()))
+        .map(str::to_string);
     let (artists, _) = links(header.get("straplineTextOne").and_then(|s| s.get("runs")));
     let cover = thumbnail(header);
-    let album = Album { name: title.clone(), id: Some(browse_id.to_string()) };
+    let album = Album {
+        name: title.clone(),
+        id: Some(browse_id.to_string()),
+    };
 
     let mut rows = Vec::new();
     if let Some(shelf) = first(response, "musicShelfRenderer") {
@@ -186,7 +193,10 @@ fn parse_artist(response: &Value, channel_id: &str) -> Result<(ArtistPage, Optio
             find_all(shelf, "musicResponsiveListItemRenderer", &mut rows);
             songs = rows.into_iter().filter_map(top_song).collect();
         } else if let Some(carousel) = section.get("musicCarouselShelfRenderer") {
-            let title = text(first(carousel, "musicCarouselShelfBasicHeaderRenderer").and_then(|h| h.get("title")));
+            let title = text(
+                first(carousel, "musicCarouselShelfBasicHeaderRenderer")
+                    .and_then(|h| h.get("title")),
+            );
             let mut items = Vec::new();
             find_all(carousel, "musicTwoRowItemRenderer", &mut items);
             let cards: Vec<Card> = items.into_iter().filter_map(card).collect();
@@ -248,14 +258,23 @@ fn card_kind(id: &str) -> Option<CardKind> {
 
 /// A search or suggestion row that opens an album or artist page rather than playing anything.
 pub(crate) fn list_card(item: &Value) -> Option<Card> {
-    let id = item.get("navigationEndpoint")?.get("browseEndpoint")?.get("browseId")?.as_str()?.to_string();
+    let id = item
+        .get("navigationEndpoint")?
+        .get("browseEndpoint")?
+        .get("browseId")?
+        .as_str()?
+        .to_string();
     let kind = card_kind(&id)?;
     let title = runs_text(column_runs(item, 0));
     if title.is_empty() {
         return None;
     }
     let detail = runs_text(column_runs(item, 1));
-    let mut parts: Vec<&str> = detail.split('•').map(str::trim).filter(|p| !p.is_empty()).collect();
+    let mut parts: Vec<&str> = detail
+        .split('•')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
     // `Artist • 238M monthly audience`: every artist row opens with the same word, so it says nothing.
     if kind == CardKind::Artist && parts.len() > 1 {
         parts.remove(0);
@@ -293,7 +312,10 @@ pub fn spawn_page(
             CardKind::Album => album(&yt, &id).await.map(Page::Album),
             CardKind::Artist => artist(&yt, &id).await.map(Page::Artist),
         };
-        let _ = tx.send(PageMsg { id, result: result.map_err(|e| e.to_string()) });
+        let _ = tx.send(PageMsg {
+            id,
+            result: result.map_err(|e| e.to_string()),
+        });
     });
 }
 
@@ -372,8 +394,14 @@ mod tests {
         let first = &album.tracks[0];
         assert_eq!(first.duration_seconds, Some(276));
         assert_eq!(first.thumbnail.as_deref(), Some("https://cover"));
-        assert_eq!(first.album.as_ref().and_then(|a| a.id.as_deref()), Some("MPREb_ram"));
-        assert_eq!(album.tracks[1].artist_names(), "Daft Punk, Pharrell Williams");
+        assert_eq!(
+            first.album.as_ref().and_then(|a| a.id.as_deref()),
+            Some("MPREb_ram")
+        );
+        assert_eq!(
+            album.tracks[1].artist_names(),
+            "Daft Punk, Pharrell Williams"
+        );
     }
 
     #[test]
@@ -388,12 +416,14 @@ mod tests {
                 column(&runs(&[("Random Access Memories", Some("MPREb_ram"))]))
             ]
         } });
-        let two_row = |id: &str, title: &str| json!({ "musicTwoRowItemRenderer": {
+        let two_row = |id: &str, title: &str| {
+            json!({ "musicTwoRowItemRenderer": {
             "title": { "runs": [ { "text": title } ] },
             "subtitle": { "runs": [ { "text": "2013" } ] },
             "navigationEndpoint": { "browseEndpoint": { "browseId": id } },
             "thumbnailRenderer": thumbs("https://card")
-        } });
+        } })
+        };
         let page = json!({
             "header": { "musicImmersiveHeaderRenderer": {
                 "title": { "runs": [ { "text": "Daft Punk" } ] },
@@ -437,13 +467,32 @@ mod tests {
     async fn live_an_album_and_its_artist_load() {
         let yt = crate::Session::new().unwrap().build_client().unwrap();
         let album = album(&yt, "MPREb_K8qWMWVqXGi").await.unwrap();
-        eprintln!("{} · {} · {:?} · {} tracks", album.title, album.kind, album.year, album.tracks.len());
+        eprintln!(
+            "{} · {} · {:?} · {} tracks",
+            album.title,
+            album.kind,
+            album.year,
+            album.tracks.len()
+        );
         assert_eq!(album.tracks.len(), 13);
         assert!(album.tracks.iter().all(|t| t.duration_seconds.is_some()));
         let id = album.artists[0].id.clone().unwrap();
         let artist = artist(&yt, &id).await.unwrap();
-        eprintln!("{} · {} songs · {} shelves", artist.name, artist.songs.len(), artist.shelves.len());
-        assert!(artist.songs.len() > 5, "the songs playlist should have been followed");
-        assert!(artist.shelves.iter().any(|s| s.cards.iter().any(|c| c.kind == CardKind::Album)));
+        eprintln!(
+            "{} · {} songs · {} shelves",
+            artist.name,
+            artist.songs.len(),
+            artist.shelves.len()
+        );
+        assert!(
+            artist.songs.len() > 5,
+            "the songs playlist should have been followed"
+        );
+        assert!(
+            artist
+                .shelves
+                .iter()
+                .any(|s| s.cards.iter().any(|c| c.kind == CardKind::Album))
+        );
     }
 }

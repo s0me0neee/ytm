@@ -72,7 +72,10 @@ pub async fn translate_lyrics(
                 .get(record_id, &backend.to)
                 .map(<[String]>::to_vec);
             if let Some(lines) = cached {
-                return Ok(TranslationView { lines, model: String::new() });
+                return Ok(TranslationView {
+                    lines,
+                    model: String::new(),
+                });
             }
         }
 
@@ -93,7 +96,10 @@ pub async fn translate_lyrics(
             }
         }
 
-        Ok(TranslationView { lines: done.lines, model: done.model })
+        Ok(TranslationView {
+            lines: done.lines,
+            model: done.model,
+        })
     })
     .await
 }

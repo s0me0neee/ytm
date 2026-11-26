@@ -244,7 +244,11 @@ impl Player {
     #[must_use]
     pub fn source_of(&self, video_id: &str) -> Source {
         let file = self.local.get(video_id).filter(|f| f.is_file());
-        source(file.map(std::path::PathBuf::as_path), self.play_downloads, self.offline)
+        source(
+            file.map(std::path::PathBuf::as_path),
+            self.play_downloads,
+            self.offline,
+        )
     }
 
     // ── accessors ────────────────────────────────────────────────────────────
@@ -634,7 +638,9 @@ impl Player {
     /// or a list of results played from one of its rows. Shuffles as
     /// [`Player::play`] does.
     pub fn play_list(&mut self, library: &Library, refs: Vec<TrackRef>, start: usize) {
-        let Some(&first) = refs.get(start) else { return };
+        let Some(&first) = refs.get(start) else {
+            return;
+        };
         self.queue = refs;
         self.revision += 1;
         self.unshuffled = None;
@@ -894,7 +900,8 @@ impl Player {
                     // the frontends list none offline, so this is a safety net.
                     Source::Unavailable => {
                         log::warn!("do_play: offline and {id} isn't downloaded — not played");
-                        self.audio.set_error("Not downloaded — unavailable offline".to_string());
+                        self.audio
+                            .set_error("Not downloaded — unavailable offline".to_string());
                     }
                 }
                 self.audio.send(Cmd::Volume(self.volume));
@@ -988,7 +995,10 @@ mod tests {
         let f = std::path::Path::new("/m/a.opus");
         assert_eq!(source(Some(f), true, false), Source::File(f.to_path_buf()));
         // Streaming by choice keeps the file to fall back on.
-        assert_eq!(source(Some(f), false, false), Source::Stream(Some(f.to_path_buf())));
+        assert_eq!(
+            source(Some(f), false, false),
+            Source::Stream(Some(f.to_path_buf()))
+        );
         assert_eq!(source(None, true, false), Source::Stream(None));
     }
 

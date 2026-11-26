@@ -29,7 +29,6 @@
    in its `lib.rs`. The crash aborts the run, so it only became visible once
    the errors below stopped stopping it first. Revisit on a newer toolchain. */
 #![allow(clippy::large_futures)]
-
 #![allow(clippy::arithmetic_side_effects)] // 61 — overflow; the ones that could bite are fixed
 #![allow(clippy::indexing_slicing)] // 22 — panics on a bad index
 #![allow(clippy::string_slice)] // 25 — panics mid-UTF-8 character

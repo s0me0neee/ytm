@@ -447,7 +447,11 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<std::time::Durati
 pub async fn fetch_raw(url: &str) -> Result<Vec<u8>, FetchError> {
     let other = |e: String| FetchError::Other(e);
     let client = client().ok_or_else(|| other("no HTTP client".into()))?;
-    let mut response = client.get(url).send().await.map_err(|e| other(e.to_string()))?;
+    let mut response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| other(e.to_string()))?;
     if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
         return Err(FetchError::RateLimited(retry_after(response.headers())));
     }
@@ -485,7 +489,10 @@ mod tests {
             h.insert(RETRY_AFTER, HeaderValue::from_static(v));
             h
         };
-        assert_eq!(retry_after(&with("7")), Some(std::time::Duration::from_secs(7)));
+        assert_eq!(
+            retry_after(&with("7")),
+            Some(std::time::Duration::from_secs(7))
+        );
         assert_eq!(retry_after(&with("Wed, 21 Oct 2026 07:28:00 GMT")), None);
         assert_eq!(retry_after(&HeaderMap::new()), None);
     }
@@ -551,7 +558,10 @@ mod tests {
         );
         // Already the biggest — nothing above it to try, so it must not
         // re-request itself.
-        assert_eq!(hd_ladder("https://i.ytimg.com/vi/abc/maxresdefault.jpg"), none);
+        assert_eq!(
+            hd_ladder("https://i.ytimg.com/vi/abc/maxresdefault.jpg"),
+            none
+        );
         // A name we don't know is not one to replace.
         assert_eq!(hd_ladder("https://i.ytimg.com/vi/abc/oardefault.jpg"), none);
         assert_eq!(hd_ladder("https://example.com/hqdefault.jpg"), none);

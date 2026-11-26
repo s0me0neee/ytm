@@ -52,7 +52,10 @@ pub fn get_playlists(state: State<'_, AppState>) -> Vec<PlaylistView> {
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)] // tauri::command requires State by value
 pub fn get_songs(state: State<'_, AppState>, index: usize) -> Vec<Track> {
-    state.library.lock().map_or_else(|_| Vec::new(), |lib| lib.songs(index).to_vec())
+    state
+        .library
+        .lock()
+        .map_or_else(|_| Vec::new(), |lib| lib.songs(index).to_vec())
 }
 
 /// Keeps the queue and the playing track meaning the same songs across a
@@ -75,7 +78,9 @@ fn follow_tracks(
     let Some(moved) = library::moved_indices(&pending.before, lib.songs(pl)) else {
         return;
     };
-    let Ok(mut player) = state.player.lock() else { return };
+    let Ok(mut player) = state.player.lock() else {
+        return;
+    };
 
     let playing_ref = player.playing().filter(|(p, _)| *p == pl);
     player.remap_refs(|(p, song)| {
@@ -178,14 +183,23 @@ pub fn refetch_playlist(state: State<'_, AppState>, index: usize) -> Result<(), 
 /// runtime it's blocking on.
 /// Starts on the saved library cut down to what is downloaded, when there is
 /// something downloaded; `false` when there isn't, and the error should stand.
-fn start_offline(app: &AppHandle, state: &AppState, yt: ytm_core::YTMusicClient, error: &str) -> Result<bool, String> {
+fn start_offline(
+    app: &AppHandle,
+    state: &AppState,
+    yt: ytm_core::YTMusicClient,
+    error: &str,
+) -> Result<bool, String> {
     let downloads = ytm_core::download::Downloads::load();
     if downloads.items.is_empty() {
         return Ok(false);
     }
     log::warn!("get_playlists failed ({error}) — starting offline");
     state.downloads.offline.store(true, Ordering::SeqCst);
-    state.player.lock().map_err(|e| e.to_string())?.set_offline(true);
+    state
+        .player
+        .lock()
+        .map_err(|e| e.to_string())?
+        .set_offline(true);
     // Kept so the commands that need one fail on the network, not on "not signed in".
     *state.client.lock().map_err(|e| e.to_string())? = Some(Arc::new(yt));
     *state.library.lock().map_err(|e| e.to_string())? = ytm_core::download::offline_library(
@@ -213,7 +227,11 @@ pub fn bootstrap(app: &AppHandle, state: &AppState) -> Result<(), String> {
         // music to play, so start offline rather than not at all — as the TUI does.
         Err(e) => {
             let e = e.to_string();
-            return if start_offline(app, state, yt, &e)? { Ok(()) } else { Err(e) };
+            return if start_offline(app, state, yt, &e)? {
+                Ok(())
+            } else {
+                Err(e)
+            };
         }
     };
 

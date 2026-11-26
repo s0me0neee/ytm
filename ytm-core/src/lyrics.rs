@@ -587,7 +587,10 @@ impl StoredLyrics {
             let (m, s) = l.split_once(':')?;
             Some(m.parse::<f64>().ok()? * 60.0 + s.parse::<f64>().ok()?)
         });
-        let synced: Vec<(f64, String)> = parse_lrc(text).into_iter().map(|l| (l.at, l.text)).collect();
+        let synced: Vec<(f64, String)> = parse_lrc(text)
+            .into_iter()
+            .map(|l| (l.at, l.text))
+            .collect();
         let instrumental = tags.get("instrumental").is_some_and(|v| v == "yes");
         let tag = |name: &str| tags.get(name).cloned().unwrap_or_default();
         Some(Self {
@@ -596,7 +599,11 @@ impl StoredLyrics {
             artist_name: tag("ar"),
             album_name: tag("al"),
             duration,
-            plain: if synced.is_empty() && !instrumental { body } else { Vec::new() },
+            plain: if synced.is_empty() && !instrumental {
+                body
+            } else {
+                Vec::new()
+            },
             synced,
             instrumental,
         })
@@ -606,7 +613,12 @@ impl StoredLyrics {
 /// `[mm:ss.xx]`'s inside, from seconds.
 fn lrc_stamp(at: f64) -> String {
     let centis = (at.max(0.0) * 100.0).round() as u64;
-    format!("{:02}:{:02}.{:02}", centis / 6000, centis / 100 % 60, centis % 100)
+    format!(
+        "{:02}:{:02}.{:02}",
+        centis / 6000,
+        centis / 100 % 60,
+        centis % 100
+    )
 }
 
 impl TrackLyrics {
@@ -1367,19 +1379,40 @@ mod tests {
     #[test]
     fn synced_lyrics_survive_an_lrc() {
         let (lrc, back) = round_trip(LyricsKind::Synced(vec![
-            LyricLine { at: 1.5, text: "どうやって".into() },
-            LyricLine { at: 61.25, text: String::new() },
-            LyricLine { at: 70.0, text: "two".into() },
+            LyricLine {
+                at: 1.5,
+                text: "どうやって".into(),
+            },
+            LyricLine {
+                at: 61.25,
+                text: String::new(),
+            },
+            LyricLine {
+                at: 70.0,
+                text: "two".into(),
+            },
         ]));
-        assert!(lrc.starts_with("[ti:PLANET]\n[ar:ラムジ]\n[al:3ラムジ]\n[lrclib:7340026]\n[length:4:04]\n"), "{lrc}");
-        assert!(lrc.contains("[00:01.50]どうやって\n[01:01.25]\n[01:10.00]two\n"), "{lrc}");
+        assert!(
+            lrc.starts_with(
+                "[ti:PLANET]\n[ar:ラムジ]\n[al:3ラムジ]\n[lrclib:7340026]\n[length:4:04]\n"
+            ),
+            "{lrc}"
+        );
+        assert!(
+            lrc.contains("[00:01.50]どうやって\n[01:01.25]\n[01:10.00]two\n"),
+            "{lrc}"
+        );
         // The id is what a bought AI translation is keyed by.
         assert_eq!(back.to_track_lyrics().id, 7_340_026);
     }
 
     #[test]
     fn plain_lyrics_are_written_untimed_and_read_back_plain() {
-        let (lrc, back) = round_trip(LyricsKind::Plain(vec!["one".into(), String::new(), "two".into()]));
+        let (lrc, back) = round_trip(LyricsKind::Plain(vec![
+            "one".into(),
+            String::new(),
+            "two".into(),
+        ]));
         assert!(lrc.ends_with("one\n\ntwo\n"), "{lrc}");
         assert!(!back.to_track_lyrics().is_synced());
     }
@@ -1388,7 +1421,10 @@ mod tests {
     fn an_instrumental_reads_back_as_one_rather_than_as_missing() {
         let (lrc, back) = round_trip(LyricsKind::Instrumental);
         assert!(lrc.contains("[instrumental:yes]"), "{lrc}");
-        assert!(matches!(back.to_track_lyrics().kind, LyricsKind::Instrumental));
+        assert!(matches!(
+            back.to_track_lyrics().kind,
+            LyricsKind::Instrumental
+        ));
     }
 
     #[test]

@@ -80,17 +80,13 @@ fn initial_state(
         client: Arc::new(Mutex::new(None)),
         fetcher: Arc::new(Mutex::new(None)),
         config: Arc::new(config),
-        lyrics_overrides: Arc::new(Mutex::new(
-            ytm_core::persistence::load_lyrics_overrides(),
-        )),
+        lyrics_overrides: Arc::new(Mutex::new(ytm_core::persistence::load_lyrics_overrides())),
         translations: Arc::new(Mutex::new(ytm_core::persistence::load_translations())),
         pending_refresh: Arc::new(Mutex::new(std::collections::HashMap::new())),
         last_emitted: Arc::new(Mutex::new(None)),
         // Resolved by `persist::try_restore_queue` as the playlists it
         // names arrive; nothing to do here but read the file.
-        pending_queue_restore: Arc::new(Mutex::new(
-            ytm_core::persistence::load_queue(),
-        )),
+        pending_queue_restore: Arc::new(Mutex::new(ytm_core::persistence::load_queue())),
         last_published: Arc::new(Mutex::new(None)),
         history: Arc::new(Mutex::new(ytm_core::persistence::load_history())),
         last_noted: Arc::new(Mutex::new(None)),

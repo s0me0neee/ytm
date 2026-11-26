@@ -38,8 +38,13 @@ fn homebrew_libmpv() -> Option<std::path::PathBuf> {
     if std::env::var("CARGO_CFG_TARGET_OS").ok()? != "macos" {
         return None;
     }
-    let out = std::process::Command::new("brew").args(["--prefix", "mpv"]).output().ok()?;
-    let prefix = String::from_utf8(out.stdout).ok().filter(|_| out.status.success())?;
+    let out = std::process::Command::new("brew")
+        .args(["--prefix", "mpv"])
+        .output()
+        .ok()?;
+    let prefix = String::from_utf8(out.stdout)
+        .ok()
+        .filter(|_| out.status.success())?;
     let lib = std::path::Path::new(prefix.trim()).join("lib");
     lib.join("libmpv.dylib").exists().then_some(lib)
 }

@@ -509,7 +509,10 @@ impl Library {
             }
         }
         hits.sort_by_key(|h| h.0);
-        hits.into_iter().take(limit).map(|(_, pl, song)| (pl, song)).collect()
+        hits.into_iter()
+            .take(limit)
+            .map(|(_, pl, song)| (pl, song))
+            .collect()
     }
 }
 
@@ -522,7 +525,10 @@ mod tests {
         let track = |id: &str, title: &str, artist: &str| Track {
             video_id: Some(id.to_string()),
             title: Some(title.to_string()),
-            artists: vec![Artist { name: artist.to_string(), id: None }],
+            artists: vec![Artist {
+                name: artist.to_string(),
+                id: None,
+            }],
             album: None,
             duration: None,
             duration_seconds: None,
@@ -530,11 +536,25 @@ mod tests {
             set_video_id: None,
         };
         let mut lib = Library::new(vec![
-            Playlist { playlist_id: "LM".into(), title: "Liked".into(), count: None },
-            Playlist { playlist_id: "PL".into(), title: "Mine".into(), count: None },
+            Playlist {
+                playlist_id: "LM".into(),
+                title: "Liked".into(),
+                count: None,
+            },
+            Playlist {
+                playlist_id: "PL".into(),
+                title: "Mine".into(),
+                count: None,
+            },
         ]);
-        lib.entries[0].songs = vec![track("a", "Starboy", "The Weeknd"), track("b", "Blinding Lights", "The Weeknd")];
-        lib.entries[1].songs = vec![track("c", "Weekend", "Someone"), track("a", "Starboy", "The Weeknd")];
+        lib.entries[0].songs = vec![
+            track("a", "Starboy", "The Weeknd"),
+            track("b", "Blinding Lights", "The Weeknd"),
+        ];
+        lib.entries[1].songs = vec![
+            track("c", "Weekend", "Someone"),
+            track("a", "Starboy", "The Weeknd"),
+        ];
 
         assert_eq!(lib.search("weeknd starboy", 10), vec![(0, 0)]);
         // "Weekend" is in a title; the two by The Weeknd only match on the artist, so they follow it.

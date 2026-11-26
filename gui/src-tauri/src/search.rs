@@ -25,18 +25,25 @@ pub async fn search(state: State<'_, AppState>, query: String) -> Result<SearchP
     crate::state::off_main(&state, move |state| {
         let yt = client(state)?;
         let rt_handle = tauri::async_runtime::handle().inner().clone();
-        rt_handle.block_on(core_search::search_page(&yt, &query)).map_err(|e| e.to_string())
+        rt_handle
+            .block_on(core_search::search_page(&yt, &query))
+            .map_err(|e| e.to_string())
     })
     .await
 }
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)] // tauri::command requires State by value
-pub async fn search_suggestions(state: State<'_, AppState>, input: String) -> Result<Suggestions, String> {
+pub async fn search_suggestions(
+    state: State<'_, AppState>,
+    input: String,
+) -> Result<Suggestions, String> {
     crate::state::off_main(&state, move |state| {
         let yt = client(state)?;
         let rt_handle = tauri::async_runtime::handle().inner().clone();
-        rt_handle.block_on(core_search::suggestions(&yt, &input)).map_err(|e| e.to_string())
+        rt_handle
+            .block_on(core_search::suggestions(&yt, &input))
+            .map_err(|e| e.to_string())
     })
     .await
 }
@@ -55,16 +62,28 @@ const MAX_LIBRARY_HITS: usize = 24;
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)] // tauri::command requires State by value
 pub fn search_library(state: State<'_, AppState>, query: String) -> Vec<LibraryHit> {
-    let Ok(lib) = state.library.lock() else { return Vec::new() };
+    let Ok(lib) = state.library.lock() else {
+        return Vec::new();
+    };
     lib.search(&query, MAX_LIBRARY_HITS)
         .into_iter()
-        .filter_map(|(playlist, song)| Some(LibraryHit { playlist, song, track: lib.track(playlist, song)?.clone() }))
+        .filter_map(|(playlist, song)| {
+            Some(LibraryHit {
+                playlist,
+                song,
+                track: lib.track(playlist, song)?.clone(),
+            })
+        })
         .collect()
 }
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)] // tauri::command requires State by value
-pub async fn add_to_playlist(state: State<'_, AppState>, playlist_id: String, video_id: String) -> Result<(), String> {
+pub async fn add_to_playlist(
+    state: State<'_, AppState>,
+    playlist_id: String,
+    video_id: String,
+) -> Result<(), String> {
     crate::state::off_main(&state, move |state| {
         let yt = client(state)?;
         let rt_handle = tauri::async_runtime::handle().inner().clone();

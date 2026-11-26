@@ -1211,12 +1211,17 @@ auto-reauth = true
         let c = parse("[download]\ndir = \"/srv/music\"\n");
         assert_eq!(c.download.dir, std::path::PathBuf::from("/srv/music"));
         // Blank is the default, not the current directory.
-        assert_eq!(parse("[download]\ndir = \"  \"\n").download.dir, parse("").download.dir);
+        assert_eq!(
+            parse("[download]\ndir = \"  \"\n").download.dir,
+            parse("").download.dir
+        );
     }
 
     #[test]
     fn download_keys_are_known() {
-        let table = "[download]\ndir = \"x\"\npremium = false\n".parse::<toml::Table>().unwrap();
+        let table = "[download]\ndir = \"x\"\npremium = false\n"
+            .parse::<toml::Table>()
+            .unwrap();
         assert_eq!(unknown(&table), Vec::<String>::new());
     }
 }

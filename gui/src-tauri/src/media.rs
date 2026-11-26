@@ -116,7 +116,9 @@ pub fn spawn_listener(app: AppHandle, state: AppState) {
 /// main-thread dispatch — and a wakeup four times a second, forever, is the
 /// cost this app spent its optimisation getting rid of.
 pub fn publish(app: &AppHandle, state: &AppState) {
-    let Some(now) = now_playing(state) else { return };
+    let Some(now) = now_playing(state) else {
+        return;
+    };
 
     let Ok(mut last) = state.last_published.lock() else {
         return;

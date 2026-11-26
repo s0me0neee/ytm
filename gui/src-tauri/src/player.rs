@@ -222,25 +222,27 @@ pub fn spawn_ticker(app: AppHandle, state: AppState) {
             crate::radio::refill(&app, &state);
 
             /* Two schedules, because the snapshot carries two kinds of news.
-               A track change, a pause, a load finishing or an error goes out
-               at once -- that is what the wait above was woken for. The clock
-               going round waits its turn, since it moves continuously and
-               nothing is learned from hearing about it more than four times a
-               second. Without the split, one interval has to serve both and
-               whichever is chosen is wrong for the other. */
+            A track change, a pause, a load finishing or an error goes out
+            at once -- that is what the wait above was woken for. The clock
+            going round waits its turn, since it moves continuously and
+            nothing is learned from hearing about it more than four times a
+            second. Without the split, one interval has to serve both and
+            whichever is chosen is wrong for the other. */
             // Before the frontend's own bookkeeping and outside its lock: this
             // is where a song ending or a load finishing first becomes visible,
             // and the OS panel has no other way to hear about it.
             crate::media::publish(&app, &state);
 
-            let Some(view) = snapshot(&state) else { continue };
+            let Some(view) = snapshot(&state) else {
+                continue;
+            };
             // A track that ended and advanced the queue arrives here rather
             // than through a command, so this is the other half of the pair.
             crate::history::observe(&app, &state, view.track.as_deref());
             /* What the *next* pass waits for. Read from the snapshot rather
-               than from `playing` above, since a track that is loading or
-               paused is still one whose state can move under the interface --
-               it is having no track at all that makes the fast loop pointless. */
+            than from `playing` above, since a track that is loading or
+            paused is still one whose state can move under the interface --
+            it is having no track at all that makes the fast loop pointless. */
             active = view.loading || (view.track.is_some() && !view.paused);
             let due = clock_sent.elapsed().as_millis() >= u128::from(CLOCK_MS);
             let Ok(mut last) = state.last_emitted.lock() else {
@@ -282,7 +284,11 @@ pub fn current_track(state: State<'_, AppState>) -> Option<Track> {
 pub fn play_pause(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     {
         let library = state.library.lock().map_err(|e| e.to_string())?;
-        state.player.lock().map_err(|e| e.to_string())?.play_pause(&library);
+        state
+            .player
+            .lock()
+            .map_err(|e| e.to_string())?
+            .play_pause(&library);
     }
     push(&app, &state);
     Ok(())
@@ -293,7 +299,11 @@ pub fn play_pause(app: AppHandle, state: State<'_, AppState>) -> Result<(), Stri
 pub fn next(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     {
         let library = state.library.lock().map_err(|e| e.to_string())?;
-        state.player.lock().map_err(|e| e.to_string())?.next(&library);
+        state
+            .player
+            .lock()
+            .map_err(|e| e.to_string())?
+            .next(&library);
     }
     push(&app, &state);
     Ok(())
@@ -304,7 +314,11 @@ pub fn next(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
 pub fn prev(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     {
         let library = state.library.lock().map_err(|e| e.to_string())?;
-        state.player.lock().map_err(|e| e.to_string())?.prev(&library);
+        state
+            .player
+            .lock()
+            .map_err(|e| e.to_string())?
+            .prev(&library);
     }
     push(&app, &state);
     Ok(())
@@ -313,7 +327,11 @@ pub fn prev(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)] // tauri::command requires State by value
 pub fn seek(app: AppHandle, state: State<'_, AppState>, delta_secs: f64) -> Result<(), String> {
-    state.player.lock().map_err(|e| e.to_string())?.seek(delta_secs);
+    state
+        .player
+        .lock()
+        .map_err(|e| e.to_string())?
+        .seek(delta_secs);
     push(&app, &state);
     Ok(())
 }
@@ -321,7 +339,11 @@ pub fn seek(app: AppHandle, state: State<'_, AppState>, delta_secs: f64) -> Resu
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)] // tauri::command requires State by value
 pub fn seek_to(app: AppHandle, state: State<'_, AppState>, secs: f64) -> Result<(), String> {
-    state.player.lock().map_err(|e| e.to_string())?.seek_to(secs);
+    state
+        .player
+        .lock()
+        .map_err(|e| e.to_string())?
+        .seek_to(secs);
     push(&app, &state);
     Ok(())
 }
@@ -329,7 +351,11 @@ pub fn seek_to(app: AppHandle, state: State<'_, AppState>, secs: f64) -> Result<
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)] // tauri::command requires State by value
 pub fn set_volume(app: AppHandle, state: State<'_, AppState>, volume: u8) -> Result<(), String> {
-    state.player.lock().map_err(|e| e.to_string())?.set_volume(volume);
+    state
+        .player
+        .lock()
+        .map_err(|e| e.to_string())?
+        .set_volume(volume);
     push(&app, &state);
     Ok(())
 }
@@ -337,7 +363,11 @@ pub fn set_volume(app: AppHandle, state: State<'_, AppState>, volume: u8) -> Res
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)] // tauri::command requires State by value
 pub fn toggle_mute(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    state.player.lock().map_err(|e| e.to_string())?.toggle_mute();
+    state
+        .player
+        .lock()
+        .map_err(|e| e.to_string())?
+        .toggle_mute();
     push(&app, &state);
     Ok(())
 }
@@ -365,7 +395,11 @@ pub fn set_mode(app: AppHandle, state: State<'_, AppState>, mode: &str) -> Resul
         "shuffle" => PlayMode::Shuffle,
         other => return Err(format!("unknown play mode: {other}")),
     };
-    state.player.lock().map_err(|e| e.to_string())?.set_mode(mode);
+    state
+        .player
+        .lock()
+        .map_err(|e| e.to_string())?
+        .set_mode(mode);
     push(&app, &state);
     Ok(())
 }
@@ -437,7 +471,11 @@ pub fn get_queue(state: State<'_, AppState>) -> Vec<QueueEntryView> {
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)] // tauri::command requires State by value
 pub fn clear_queue(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    state.player.lock().map_err(|e| e.to_string())?.clear_queue();
+    state
+        .player
+        .lock()
+        .map_err(|e| e.to_string())?
+        .clear_queue();
     push(&app, &state);
     Ok(())
 }
@@ -451,8 +489,13 @@ pub fn clear_queue(app: AppHandle, state: State<'_, AppState>) -> Result<(), Str
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)] // tauri::command requires State by value
 pub fn prefetch(state: State<'_, AppState>, playlist: usize, song: usize) {
-    let Ok(library) = state.library.lock() else { return };
-    let Some(video_id) = library.track(playlist, song).and_then(|t| t.video_id.as_deref()) else {
+    let Ok(library) = state.library.lock() else {
+        return;
+    };
+    let Some(video_id) = library
+        .track(playlist, song)
+        .and_then(|t| t.video_id.as_deref())
+    else {
         return;
     };
     if let Ok(player) = state.player.lock() {
@@ -462,10 +505,18 @@ pub fn prefetch(state: State<'_, AppState>, playlist: usize, song: usize) {
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)] // tauri::command requires State by value
-pub fn remove_from_queue(app: AppHandle, state: State<'_, AppState>, q_pos: usize) -> Result<(), String> {
+pub fn remove_from_queue(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    q_pos: usize,
+) -> Result<(), String> {
     {
         let library = state.library.lock().map_err(|e| e.to_string())?;
-        state.player.lock().map_err(|e| e.to_string())?.remove_from_queue(&library, q_pos);
+        state
+            .player
+            .lock()
+            .map_err(|e| e.to_string())?
+            .remove_from_queue(&library, q_pos);
     }
     push(&app, &state);
     Ok(())
@@ -476,7 +527,11 @@ pub fn remove_from_queue(app: AppHandle, state: State<'_, AppState>, q_pos: usiz
 pub fn jump_to(app: AppHandle, state: State<'_, AppState>, q_pos: usize) -> Result<(), String> {
     {
         let library = state.library.lock().map_err(|e| e.to_string())?;
-        state.player.lock().map_err(|e| e.to_string())?.jump_to(&library, q_pos);
+        state
+            .player
+            .lock()
+            .map_err(|e| e.to_string())?
+            .jump_to(&library, q_pos);
     }
     push(&app, &state);
     Ok(())

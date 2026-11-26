@@ -1,15 +1,15 @@
 /* Held to the same `deny`-level list as `ytm-core`, and likewise never
-   actually passing it: in the monorepo the table was `[workspace.lints]`,
-   which a member only inherits by saying `[lints] workspace = true`, and only
-   `gui/src-tauri` ever did; in the standalone split it is inline and has been
-   failing since that repo was created. See the longer note in `ytm-core`'s
-   `lib.rs`.
+actually passing it: in the monorepo the table was `[workspace.lints]`,
+which a member only inherits by saying `[lints] workspace = true`, and only
+`gui/src-tauri` ever did; in the standalone split it is inline and has been
+failing since that repo was created. See the longer note in `ytm-core`'s
+`lib.rs`.
 
-   158 findings here, listed rather than quietly dropped: each line is a
-   category still to burn down, with what it costs, and deleting a line is the
-   unit of that work. Everything not named stays denied, so the gate is real
-   for new code while the backlog is open. The one `expect` this surfaced is
-   gone rather than exempted — it is now an ordinary mutable borrow. */
+158 findings here, listed rather than quietly dropped: each line is a
+category still to burn down, with what it costs, and deleting a line is the
+unit of that work. Everything not named stays denied, so the gate is real
+for new code while the backlog is open. The one `expect` this surfaced is
+gone rather than exempted — it is now an ordinary mutable borrow. */
 #![allow(clippy::arithmetic_side_effects)] // 58 — overflow
 #![allow(clippy::indexing_slicing)] // 8 — panics on a bad index
 #![allow(clippy::as_conversions)] // 45 — silent truncation

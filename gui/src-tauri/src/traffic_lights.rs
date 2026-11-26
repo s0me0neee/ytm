@@ -18,15 +18,26 @@ pub fn place(ns_window: Option<*mut c_void>) {
     }
     let Some(ptr) = ns_window else { return };
     // SAFETY: tauri's live NSWindow for this window, used on the main thread within this call.
-    let Some(ns_window) = (unsafe { ptr.cast::<NSWindow>().as_ref() }) else { return };
+    let Some(ns_window) = (unsafe { ptr.cast::<NSWindow>().as_ref() }) else {
+        return;
+    };
 
-    let kinds = [NSWindowButton::CloseButton, NSWindowButton::MiniaturizeButton, NSWindowButton::ZoomButton];
-    let [Some(close), Some(mini), Some(zoom)] = kinds.map(|k| ns_window.standardWindowButton(k)) else {
+    let kinds = [
+        NSWindowButton::CloseButton,
+        NSWindowButton::MiniaturizeButton,
+        NSWindowButton::ZoomButton,
+    ];
+    let [Some(close), Some(mini), Some(zoom)] = kinds.map(|k| ns_window.standardWindowButton(k))
+    else {
         return;
     };
     // SAFETY: plain view-hierarchy reads on the main thread.
-    let Some(titlebar) = (unsafe { close.superview() }) else { return };
-    let Some(container) = (unsafe { titlebar.superview() }) else { return };
+    let Some(titlebar) = (unsafe { close.superview() }) else {
+        return;
+    };
+    let Some(container) = (unsafe { titlebar.superview() }) else {
+        return;
+    };
 
     // As tall as the header, so a button centred on its midline is not clipped.
     let height = 2.0 * HEADER_MIDLINE;

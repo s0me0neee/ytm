@@ -615,16 +615,16 @@ fn run(
         init.set_property("audio-display", "no")?;
 
         /* mpv's built-in Lua scripts, off. Each is a *thread* — a `sample` of
-           the running app found seven of them (`stats`, `console`, `select`,
-           `positioning`, `commands`, `context_menu`, plus the OSC), every one
-           an on-screen or interactive feature of the mpv *player*. This mpv
-           has no window, no video output and no keyboard: there is nothing any
-           of them could draw on or respond to, so they were pure inventory.
+        the running app found seven of them (`stats`, `console`, `select`,
+        `positioning`, `commands`, `context_menu`, plus the OSC), every one
+        an on-screen or interactive feature of the mpv *player*. This mpv
+        has no window, no video output and no keyboard: there is nothing any
+        of them could draw on or respond to, so they were pure inventory.
 
-           `load-scripts` is deliberately left alone. It would take `ytdl_hook`
-           with it, which is the fallback `Cmd::Play` drops to when a direct
-           resolve fails — the path that keeps playback working when yt-dlp
-           and mpv disagree about a URL. */
+        `load-scripts` is deliberately left alone. It would take `ytdl_hook`
+        with it, which is the fallback `Cmd::Play` drops to when a direct
+        resolve fails — the path that keeps playback working when yt-dlp
+        and mpv disagree about a URL. */
         for script in [
             "osc",
             "load-stats-overlay",
@@ -639,10 +639,10 @@ fn run(
         }
 
         /* And mpv's terminal handling. It is a library here, not a program:
-           there is no terminal of its own to read keys from or print status
-           to, and under the TUI the terminal it would find belongs to
-           crossterm in raw mode. Same reasoning for the key bindings — every
-           command reaches this mpv through `Cmd`, never a keypress. */
+        there is no terminal of its own to read keys from or print status
+        to, and under the TUI the terminal it would find belongs to
+        crossterm in raw mode. Same reasoning for the key bindings — every
+        command reaches this mpv through `Cmd`, never a keypress. */
         init.set_property("terminal", "no")?;
         init.set_property("input-terminal", "no")?;
         init.set_property("input-default-bindings", "no")?;
@@ -662,22 +662,22 @@ fn run(
         init.set_property("keep-open", "yes")?;
 
         /* Hold the signal under full scale. Nothing upstream does: YouTube's
-           CDN hands back the master as it was cut, and four of five tracks
-           measured off it decode to peaks above 0 dBFS — the loudest at
-           +2.0 dBTP. mpv has no headroom to absorb that, so the peaks are
-           flattened by whatever converts to the sound card's format, which is
-           clipping in the one place nothing can be done about it afterwards.
+        CDN hands back the master as it was cut, and four of five tracks
+        measured off it decode to peaks above 0 dBFS — the loudest at
+        +2.0 dBTP. mpv has no headroom to absorb that, so the peaks are
+        flattened by whatever converts to the sound card's format, which is
+        clipping in the one place nothing can be done about it afterwards.
 
-           `level=no` is the load-bearing half. `alimiter`'s `level` defaults
-           to *true*, which makes it an auto-gain stage that lifts quiet
-           material up to the ceiling — the opposite of what is wanted here,
-           and silent about it. Off, the filter only ever attenuates, so a
-           track that never reaches the ceiling passes through untouched.
+        `level=no` is the load-bearing half. `alimiter`'s `level` defaults
+        to *true*, which makes it an auto-gain stage that lifts quiet
+        material up to the ceiling — the opposite of what is wanted here,
+        and silent about it. Off, the filter only ever attenuates, so a
+        track that never reaches the ceiling passes through untouched.
 
-           Attack and release are libavfilter's defaults, named rather than
-           left implicit because they are what makes this transparent: 5ms is
-           short enough to catch a peak without pulling the note down with
-           it, and 50ms long enough not to modulate the bass. */
+        Attack and release are libavfilter's defaults, named rather than
+        left implicit because they are what makes this transparent: 5ms is
+        short enough to catch a peak without pulling the note down with
+        it, and 50ms long enough not to modulate the bass. */
         if let Some(limit) = audio.limit_amplitude() {
             init.set_property(
                 "af",
@@ -752,11 +752,15 @@ fn run(
                     if pending_resolve.as_deref() == Some(id.as_str()) {
                         if let Some(file) = pending_fallback.take() {
                             // No stream — the network is down, most likely — but the song is on disk.
-                            log::warn!("[audio] resolve failed for {id} — playing the download instead");
+                            log::warn!(
+                                "[audio] resolve failed for {id} — playing the download instead"
+                            );
                             load_url(&mpv, &file.to_string_lossy());
                         } else {
                             // Fall back to mpv's own ytdl_hook so playback still works.
-                            log::warn!("[audio] resolve failed for {id} — falling back to ytdl_hook");
+                            log::warn!(
+                                "[audio] resolve failed for {id} — falling back to ytdl_hook"
+                            );
                             load_url(&mpv, &format!("https://music.youtube.com/watch?v={id}"));
                         }
                         pending_resolve = None;
@@ -944,24 +948,24 @@ fn run(
         }
 
         /* Wait, rather than sleep. This used to be an unconditional
-           `sleep(20ms)`, which meant the thread woke 50 times a second for
-           the whole life of the process -- playing, paused, or sitting on an
-           empty queue overnight. Idle wakeups are what keep a laptop's SoC
-           out of its deep sleep states, and this was the largest source of
-           them in the app by some way.
+        `sleep(20ms)`, which meant the thread woke 50 times a second for
+        the whole life of the process -- playing, paused, or sitting on an
+        empty queue overnight. Idle wakeups are what keep a laptop's SoC
+        out of its deep sleep states, and this was the largest source of
+        them in the app by some way.
 
-           Blocking on the command channel is better on *both* axes at once.
-           A command no longer waits for the current sleep to expire, so a
-           keypress is acted on the moment it arrives instead of up to 20ms
-           later; and with nothing to do, the timeout is all that is left, so
-           the cost of being idle is the cost of the timeout.
+        Blocking on the command channel is better on *both* axes at once.
+        A command no longer waits for the current sleep to expire, so a
+        keypress is acted on the moment it arrives instead of up to 20ms
+        later; and with nothing to do, the timeout is all that is left, so
+        the cost of being idle is the cost of the timeout.
 
-           Which is why it is chosen by what is actually happening. While a
-           track runs there are mpv events worth collecting promptly -- the
-           clock the progress bar and the lyric timing read. Paused or
-           stopped, nothing arrives that anybody is waiting for: playback
-           cannot end on its own, and anything the user does comes down this
-           very channel and wakes it immediately. */
+        Which is why it is chosen by what is actually happening. While a
+        track runs there are mpv events worth collecting promptly -- the
+        clock the progress bar and the lyric timing read. Paused or
+        stopped, nothing arrives that anybody is waiting for: playback
+        cannot end on its own, and anything the user does comes down this
+        very channel and wakes it immediately. */
         // Anything a listener would redraw for, told once rather than
         // discovered by asking. See `AudioEngine::changed`.
         let interval = {
@@ -971,7 +975,10 @@ fn run(
                 was = now;
                 changed.notify_waiters();
             }
-            match (s.loading || (s.track.is_some() && !s.paused), s.track.is_some()) {
+            match (
+                s.loading || (s.track.is_some() && !s.paused),
+                s.track.is_some(),
+            ) {
                 (true, _) => ACTIVE_POLL,
                 (false, true) => IDLE_POLL,
                 (false, false) => STOPPED_POLL,
@@ -1111,7 +1118,10 @@ mod tests {
             .filter_map(|_| resolve_url(&handle, "0JqnlBedvvQ"))
             .filter(|url| serves_whole_file(&handle, url))
             .count();
-        assert!(played >= 3, "only {played} of 4 resolves gave a playable URL");
+        assert!(
+            played >= 3,
+            "only {played} of 4 resolves gave a playable URL"
+        );
     }
 
     #[test]

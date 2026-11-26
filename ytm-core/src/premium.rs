@@ -60,7 +60,10 @@ pub fn yt_dlp_args() -> Vec<String> {
         "--plugin-dirs".to_string(),
         plugins_dir().to_string_lossy().into_owned(),
         "--extractor-args".to_string(),
-        format!("youtubepot-bgutilscript:server_home={}", server_dir().to_string_lossy()),
+        format!(
+            "youtubepot-bgutilscript:server_home={}",
+            server_dir().to_string_lossy()
+        ),
     ]
 }
 
@@ -76,10 +79,12 @@ fn plugin_ok(zip: &Path) -> bool {
 
 fn sha256_hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
-    Sha256::digest(bytes).iter().fold(String::with_capacity(64), |mut out, b| {
-        let _ = write!(out, "{b:02x}");
-        out
-    })
+    Sha256::digest(bytes)
+        .iter()
+        .fold(String::with_capacity(64), |mut out, b| {
+            let _ = write!(out, "{b:02x}");
+            out
+        })
 }
 
 /// A JavaScript runtime the token script can run on, deno preferred as yt-dlp's is.
@@ -147,7 +152,9 @@ impl Status {
         match &self.yt_dlp {
             None => out.push("yt-dlp isn't installed".to_string()),
             Some(v) if !new_enough(v) => {
-                out.push(format!("yt-dlp {v} is too old — {MIN_YT_DLP} or later is needed"));
+                out.push(format!(
+                    "yt-dlp {v} is too old — {MIN_YT_DLP} or later is needed"
+                ));
             }
             Some(_) => {}
         }
@@ -164,7 +171,8 @@ impl Status {
 /// yt-dlp versions are dates, `2026.11.23` or a nightly `2026.11.23.233012`,
 /// so comparing them as dotted numbers orders them.
 fn new_enough(version: &str) -> bool {
-    let parts = |v: &str| -> Vec<u64> { v.trim().split('.').map_while(|p| p.parse().ok()).collect() };
+    let parts =
+        |v: &str| -> Vec<u64> { v.trim().split('.').map_while(|p| p.parse().ok()).collect() };
     parts(version) >= parts(MIN_YT_DLP)
 }
 
@@ -189,11 +197,20 @@ fn run(program: &str, args: &[&str], dir: &Path) -> Result<(), String> {
     if out.status.success() {
         return Ok(());
     }
-    let text = String::from_utf8_lossy(if out.stderr.is_empty() { &out.stdout } else { &out.stderr }).into_owned();
+    let text = String::from_utf8_lossy(if out.stderr.is_empty() {
+        &out.stdout
+    } else {
+        &out.stderr
+    })
+    .into_owned();
     Err(format!(
         "{program} {} failed: {}",
         args.first().copied().unwrap_or_default(),
-        text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no output").trim()
+        text.lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("no output")
+            .trim()
     ))
 }
 
@@ -210,7 +227,8 @@ pub fn install(mut step: impl FnMut(&str)) -> Result<(), String> {
     }
     let root = root();
     if root.exists() {
-        std::fs::remove_dir_all(&root).map_err(|e| format!("couldn't clear {}: {e}", root.display()))?;
+        std::fs::remove_dir_all(&root)
+            .map_err(|e| format!("couldn't clear {}: {e}", root.display()))?;
     }
     std::fs::create_dir_all(plugins_dir()).map_err(|e| e.to_string())?;
 
@@ -221,7 +239,9 @@ pub fn install(mut step: impl FnMut(&str)) -> Result<(), String> {
     let bytes = download(&url)?;
     let got = sha256_hex(&bytes);
     if got != PLUGIN_SHA256 {
-        return Err(format!("the plugin's checksum is wrong ({got}) — not installing it"));
+        return Err(format!(
+            "the plugin's checksum is wrong ({got}) — not installing it"
+        ));
     }
     std::fs::write(plugin_zip(), &bytes).map_err(|e| e.to_string())?;
 
@@ -229,7 +249,16 @@ pub fn install(mut step: impl FnMut(&str)) -> Result<(), String> {
     let src = source_dir();
     run(
         "git",
-        &["clone", "--quiet", "--depth", "1", "--branch", BGUTIL_VERSION, REPO, &src.to_string_lossy()],
+        &[
+            "clone",
+            "--quiet",
+            "--depth",
+            "1",
+            "--branch",
+            BGUTIL_VERSION,
+            REPO,
+            &src.to_string_lossy(),
+        ],
         &root,
     )?;
     let head = Command::new("git")
@@ -239,7 +268,9 @@ pub fn install(mut step: impl FnMut(&str)) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let head = String::from_utf8_lossy(&head.stdout).trim().to_string();
     if head != SCRIPT_COMMIT {
-        return Err(format!("the token script isn't the pinned commit ({head}) — not building it"));
+        return Err(format!(
+            "the token script isn't the pinned commit ({head}) — not building it"
+        ));
     }
 
     let server = server_dir();
@@ -252,7 +283,11 @@ pub fn install(mut step: impl FnMut(&str)) -> Result<(), String> {
         }
         Runtime::Deno => {
             step("Installing the script's dependencies with deno…");
-            run("deno", &["install", "--allow-scripts=npm:canvas", "--frozen"], &server)?;
+            run(
+                "deno",
+                &["install", "--allow-scripts=npm:canvas", "--frozen"],
+                &server,
+            )?;
         }
     }
     if !installed() {
@@ -276,11 +311,16 @@ fn download(url: &str) -> Result<Vec<u8>, String> {
         .build()
         .map_err(|e| e.to_string())?;
     rt.block_on(async {
-        let resp = reqwest::get(url).await.map_err(|e| format!("download failed: {e}"))?;
+        let resp = reqwest::get(url)
+            .await
+            .map_err(|e| format!("download failed: {e}"))?;
         if !resp.status().is_success() {
             return Err(format!("download failed: HTTP {}", resp.status()));
         }
-        resp.bytes().await.map(|b| b.to_vec()).map_err(|e| format!("download failed: {e}"))
+        resp.bytes()
+            .await
+            .map(|b| b.to_vec())
+            .map_err(|e| format!("download failed: {e}"))
     })
 }
 
@@ -345,9 +385,12 @@ mod tests {
             eprintln!("no browser.json — stopping after the install");
             return;
         };
-        let Ok(header) = serde_json::from_str::<serde_json::Value>(&json)
-            .map(|v| v.get("cookie").and_then(|c| c.as_str()).unwrap_or_default().to_string())
-        else {
+        let Ok(header) = serde_json::from_str::<serde_json::Value>(&json).map(|v| {
+            v.get("cookie")
+                .and_then(|c| c.as_str())
+                .unwrap_or_default()
+                .to_string()
+        }) else {
             eprintln!("browser.json has no cookie header — stopping after the install");
             return;
         };
@@ -366,6 +409,9 @@ mod tests {
             .expect("yt-dlp ran");
         let text = String::from_utf8_lossy(&out.stdout);
         eprintln!("{text}");
-        assert!(text.lines().any(|l| l.trim_start().starts_with("141 ")), "no 141 in the list");
+        assert!(
+            text.lines().any(|l| l.trim_start().starts_with("141 ")),
+            "no 141 in the list"
+        );
     }
 }

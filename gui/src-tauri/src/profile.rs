@@ -66,7 +66,10 @@ pub fn log_render_timing(commits: Vec<Commit>) {
         ids,
     );
 
-    let opened = std::fs::OpenOptions::new().create(true).append(true).open(&path);
+    let opened = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path);
     match opened {
         Ok(mut f) => {
             if let Err(e) = writeln!(f, "{line}") {

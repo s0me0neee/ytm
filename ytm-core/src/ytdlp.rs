@@ -36,7 +36,9 @@ fn scan() -> Option<PathBuf> {
         if !candidate.is_file() {
             continue;
         }
-        let Some(version) = version_of(&candidate) else { continue };
+        let Some(version) = version_of(&candidate) else {
+            continue;
+        };
         found.push((version, candidate));
     }
     found.sort_by(|a, b| b.0.cmp(&a.0));
@@ -53,7 +55,11 @@ fn scan() -> Option<PathBuf> {
 }
 
 fn exe_name() -> &'static str {
-    if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" }
+    if cfg!(windows) {
+        "yt-dlp.exe"
+    } else {
+        "yt-dlp"
+    }
 }
 
 /// `2026.11.23` or a nightly `2026.11.23.233012`, as numbers so they order.
@@ -68,7 +74,11 @@ fn version_of(path: &std::path::Path) -> Option<Vec<u64>> {
         return None;
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    let parts: Vec<u64> = text.trim().split('.').map_while(|p| p.parse().ok()).collect();
+    let parts: Vec<u64> = text
+        .trim()
+        .split('.')
+        .map_while(|p| p.parse().ok())
+        .collect();
     (!parts.is_empty()).then_some(parts)
 }
 
