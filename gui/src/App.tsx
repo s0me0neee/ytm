@@ -63,6 +63,7 @@ import type {
   Target,
   Track,
   TranslateMode,
+  TranslationView,
 } from "./types";
 import { LIKED_PLAYLIST_ID, SEARCH_PLAYLIST_ID } from "./types";
 import { AlbumView, loadAlbum } from "./views/AlbumView";
@@ -364,7 +365,7 @@ function App() {
     }
     let live = true;
     setTranslateBusy(true);
-    invoke<{ lines: string[] }>("translate_lyrics", {
+    invoke<TranslationView>("translate_lyrics", {
       recordId: lyrics.recordId,
       lines: lyrics.lines.map((l) => l.text),
       useAi: translateMode === "ai",

@@ -50,6 +50,7 @@ pub async fn search_suggestions(
 
 /// A library track a query matched, addressed the way every library row is.
 #[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub struct LibraryHit {
     playlist: usize,
     song: usize,

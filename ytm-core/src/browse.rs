@@ -15,18 +15,21 @@ use crate::search::{column_runs, find_all, first_str, links, parse_duration, thu
 const MAX_TOP_SONGS: usize = 50;
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct AlbumPage {
     pub browse_id: String,
     pub title: String,
     /// `Album`, `Single` or `EP`, as the page labels itself.
     pub kind: String,
     pub year: Option<String>,
+    #[cfg_attr(feature = "ts", ts(as = "Vec<crate::library::ts::Artist>"))]
     pub artists: Vec<Artist>,
     pub thumbnail: Option<String>,
     pub tracks: Vec<Track>,
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct ArtistPage {
     pub channel_id: String,
     pub name: String,
@@ -38,18 +41,21 @@ pub struct ArtistPage {
 
 /// A row of cards: albums, singles, or related artists.
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Shelf {
     pub title: String,
     pub cards: Vec<Card>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum CardKind {
     Album,
     Artist,
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Card {
     pub kind: CardKind,
     /// A browse id: `MPREb_…` for an album, `UC…` for an artist.

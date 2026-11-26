@@ -14,10 +14,13 @@ use crate::error::{Error, Result};
 // ── types ────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Track {
     pub video_id: Option<String>,
     pub title: Option<String>,
+    #[cfg_attr(feature = "ts", ts(as = "Vec<crate::library::ts::Artist>"))]
     pub artists: Vec<Artist>,
+    #[cfg_attr(feature = "ts", ts(as = "Option<crate::library::ts::Album>"))]
     pub album: Option<Album>,
     pub duration: Option<String>,
     pub duration_seconds: Option<u32>,
@@ -30,6 +33,22 @@ pub struct Track {
     /// This row's own id within its playlist, which removing it needs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub set_video_id: Option<String>,
+}
+
+/// `ytmusicapi`'s two references, mirrored field for field: TS can't be derived on another crate's type.
+#[cfg(feature = "ts")]
+pub mod ts {
+    #[derive(ts_rs::TS)]
+    pub struct Artist {
+        pub name: String,
+        pub id: Option<String>,
+    }
+
+    #[derive(ts_rs::TS)]
+    pub struct Album {
+        pub name: String,
+        pub id: Option<String>,
+    }
 }
 
 impl Track {

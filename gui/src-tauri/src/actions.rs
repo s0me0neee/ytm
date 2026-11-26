@@ -22,6 +22,7 @@ const LIKED: &str = "LM";
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub enum Target {
     /// A row of one of the user's playlists, by position.
     Library { playlist: usize, song: usize },

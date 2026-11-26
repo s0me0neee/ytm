@@ -293,6 +293,7 @@ const MAX_HISTORY_TRACKS: usize = 100;
 /// way the row can be drawn with no library at all, and played by resolving the
 /// video id against whatever the library holds now.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct PlayedTrack {
     pub track: crate::library::Track,
     /// Where it was played from, when that was a real playlist. `None` for a

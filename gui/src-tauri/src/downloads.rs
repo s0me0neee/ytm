@@ -70,6 +70,7 @@ pub fn downloader(
 /// What the page needs to mark rows and playlists.
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub struct DownloadsView {
     downloaded: Vec<String>,
     progress: HashMap<String, f32>,
@@ -450,6 +451,7 @@ pub fn set_play_downloads(
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub struct PremiumView {
     ready: bool,
     /// Installing the provider is all that's missing.

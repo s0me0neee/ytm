@@ -8,6 +8,7 @@ use ytm_core::{LyricsKind, LyricsQuery, LyricsService, TrackLyrics};
 use crate::state::AppState;
 
 #[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub struct LyricLineView {
     pub at: f64,
     pub text: String,
@@ -15,6 +16,7 @@ pub struct LyricLineView {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub struct LyricsView {
     pub synced: bool,
     pub lines: Vec<LyricLineView>,
@@ -30,6 +32,7 @@ pub struct LyricsView {
 /// One row of the `c` picker.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub struct LyricsChoiceView {
     pub id: u64,
     pub track_name: String,

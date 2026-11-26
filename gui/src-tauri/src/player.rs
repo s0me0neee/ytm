@@ -18,6 +18,7 @@ use crate::state::AppState;
 /// the panel that draws the queue asks for it by name (`get_queue`) when
 /// `queue_revision` says there is something new to draw.
 #[derive(Serialize, Clone, Default, PartialEq)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub struct PlaybackStateView {
     pub elapsed: f64,
     pub total: f64,
@@ -412,6 +413,7 @@ pub fn set_mode(app: AppHandle, state: State<'_, AppState>, mode: &str) -> Resul
 /// names, since the queue itself holds only `(playlist, song)` positions.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub struct QueueEntryView {
     /// Position in the queue -- what `jump_to` and `remove_from_queue` take.
     pub q_pos: usize,

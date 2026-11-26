@@ -36,6 +36,7 @@ cargo run -p ytm-core --example cover_audit 300    # first 300 tracks
 cd gui && bun install
 cd gui && bun tauri dev     # dev build, opens a window
 cd gui && bun tauri build   # release bundle
+cd gui && bun run bindings    # regenerate src/bindings/*.ts from the Rust types (ts-rs)
 
 # Releases are cut by `dist` (cargo-dist) from a pushed tag: `v1.0.0` builds both
 # binaries for five targets and publishes one GitHub Release. Nothing is released
@@ -1037,7 +1038,7 @@ The frontend is laid out by what it is: `App.tsx` holds state, navigation and th
 builders; `views/` is one file per page (`HomeView`, `PlaylistPage`, `SearchPage`,
 `AlbumView`, `ArtistView`, `NowPlayingView` with `LyricsPanel`/`LyricsPicker`);
 `components/` the shared pieces (`TrackList`, `PlayerBar`, `Transport`, `PlaylistNav`,
-`QueuePanel`, `SearchBox`, `Shelf`, `SongGrid`, `CardActions`, `Menu`, `Modal`, `Tip`, …); `types.ts` mirrors the backend's views; `api.ts`'s
+`QueuePanel`, `SearchBox`, `Shelf`, `SongGrid`, `CardActions`, `Menu`, `Modal`, `Tip`, …); `types.ts` re-exports the backend's types from `bindings/`, which `ts-rs` generates from the Rust (`bun run bindings`, also run by `cargo test`) and nobody edits — so a field renamed in Rust is a `tsc` error rather than an `undefined` at runtime; only frontend-only types (`Route`) are written there by hand; `api.ts`'s
 `call` is `invoke` with a toast on failure, which is how every error reaches the user — there is
 no error box. `context.ts` is two contexts: `ActionsContext` (`navigate`, `toggleLike`, the
 menu builders — never changes) and `StateContext` (playlists, the liked set, the playing track,
@@ -1505,6 +1506,15 @@ and pin.
 `tauri-plugin-opener` and `tauri-plugin-clipboard-manager` are used from Rust only, through
 `actions.rs`'s own commands; no capability grants the page their JS commands, so the page
 can open and copy only what those commands validate.
+
+**`ts-rs 12`** writes `gui/src/bindings/`. It is a *dev*-dependency of `ytm-gui` and an
+optional one of `ytm-core` (feature `ts`, turned on only by `ytm-gui`'s dev-dependency), so
+neither shipped binary carries it. `bindings.rs`'s `export_bindings` test lists the root types
+and exports them with everything they reference; a new type the page receives goes in that
+list and gets `#[cfg_attr(test, derive(ts_rs::TS))]` (`feature = "ts"` in `ytm-core`).
+`ytmusicapi`'s `Artist`/`Album` are another crate's, so `library::ts` mirrors them and the
+fields holding them say `ts(as = …)`. Large integers export as `number`, not `bigint`, since
+JSON arrives as numbers.
 
 The frontend's libraries: Radix (`react-context-menu`, `react-dialog`, `react-tooltip`,
 `react-slider`) for the parts with real keyboard and focus behaviour to get right — menus with

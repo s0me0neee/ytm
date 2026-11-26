@@ -18,6 +18,7 @@ impl Drop for BootstrapGuard<'_> {
 }
 
 #[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub struct PlaylistView {
     pub playlist_id: String,
     pub title: String,

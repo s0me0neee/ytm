@@ -595,6 +595,7 @@ impl Config {
 /// (an AI flag that is on with no key behind it), not what the app made of it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Settings {
     pub lyrics_offset: f64,
     pub translate_to: String,

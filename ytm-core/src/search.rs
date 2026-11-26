@@ -58,6 +58,7 @@ const PER_FILTER: usize = 20;
 /// What a result *is*, reduced from `musicVideoType` to the distinction that
 /// matters when choosing one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum ResultKind {
     /// An art track: catalogue audio with an album and a release duration.
     Song,
@@ -92,6 +93,7 @@ impl ResultKind {
 
 /// One search hit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct SearchResult {
     pub video_id: String,
     pub title: String,
@@ -111,6 +113,7 @@ pub struct SearchResult {
     pub thumbnail: Option<String>,
     /// The credited artists with their channel ids, where the row links them.
     #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(as = "Vec<crate::library::ts::Artist>"))]
     pub artists: Vec<ytmusicapi::Artist>,
     /// The album's browse id (`MPREb_…`), where the row links it.
     #[serde(default)]
@@ -388,6 +391,7 @@ pub async fn search(yt: &YTMusicClient, query: &str) -> Result<Vec<SearchResult>
 
 /// Everything a query finds, by kind: what a results page lays out as sections.
 #[derive(Debug, Clone, Default, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct SearchPage {
     pub songs: Vec<SearchResult>,
     pub videos: Vec<SearchResult>,
@@ -458,6 +462,7 @@ pub async fn search_page(yt: &YTMusicClient, query: &str) -> Result<SearchPage> 
 
 /// What the search box offers while a query is being typed.
 #[derive(Debug, Clone, Default, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Suggestions {
     /// Completions of the query, to search for as they are.
     pub queries: Vec<String>,

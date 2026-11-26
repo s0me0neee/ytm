@@ -14,6 +14,7 @@ use ytm_core::translate::{Provider, language_name};
 use crate::state::AppState;
 
 #[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub struct Choice {
     value: String,
     label: String,
@@ -21,6 +22,7 @@ pub struct Choice {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub struct SettingsView {
     settings: Settings,
     /// Why the file couldn't be read; the page shows it and saves nothing over it.

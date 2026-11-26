@@ -1,5 +1,7 @@
 mod actions;
 mod auth;
+#[cfg(test)]
+mod bindings;
 mod cover;
 mod downloads;
 mod history;

@@ -11,6 +11,7 @@ use crate::state::AppState;
 /// the settings page saves (`config-changed`).
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub struct ConfigView {
     /// Seconds to shift every lyric line by. Applied to the clock handed to
     /// the active-line search, never to the cached records.
@@ -33,6 +34,7 @@ pub fn get_config(state: State<'_, AppState>) -> ConfigView {
 }
 
 #[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub struct TranslationView {
     /// One entry per input line, empty where nothing could be translated.
     pub lines: Vec<String>,

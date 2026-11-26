@@ -21,6 +21,7 @@ use crate::state::AppState;
 
 /// The home page's list.
 #[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub struct HistoryView {
     pub tracks: Vec<PlayedTrack>,
 }
