@@ -606,7 +606,8 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let mut controls = MediaControls::new(rt.handle()).expect("system media controls");
+        let mut controls =
+            MediaControls::new(rt.handle(), Host::Console).expect("system media controls");
 
         controls.update(&NowPlaying {
             state: PlayState::Playing,
