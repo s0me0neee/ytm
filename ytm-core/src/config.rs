@@ -777,12 +777,26 @@ impl Settings {
 /// Sets `[section] key`, keeping the comment that sat beside the old value.
 fn put(doc: &mut toml_edit::DocumentMut, section: &str, key: &str, mut value: toml_edit::Value) {
     if !doc.get(section).is_some_and(toml_edit::Item::is_table_like) {
-        doc[section] = toml_edit::table();
+        doc.insert(section, toml_edit::table());
     }
-    if let Some(old) = doc[section].get(key).and_then(toml_edit::Item::as_value) {
-        *value.decor_mut() = old.decor().clone();
+    let Some(table) = doc
+        .get_mut(section)
+        .and_then(toml_edit::Item::as_table_like_mut)
+    else {
+        return;
+    };
+    // Assigned in place: `insert` would replace the key too, and a comment above it with it.
+    match table.get_mut(key) {
+        Some(slot) => {
+            if let Some(old) = slot.as_value() {
+                *value.decor_mut() = old.decor().clone();
+            }
+            *slot = toml_edit::Item::Value(value);
+        }
+        None => {
+            table.insert(key, toml_edit::Item::Value(value));
+        }
     }
-    doc[section][key] = toml_edit::Item::Value(value);
 }
 
 /// Records the browser yt-dlp just extracted cookies from, so the next expiry

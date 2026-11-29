@@ -464,6 +464,7 @@ fn truncate_line(text: &str, max: usize) -> String {
 
 /// `m:ss`, or `h:mm:ss` past an hour — the old form printed a 70-minute track
 /// as `70:11` and clipped anything over 100 minutes.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // clamped ≥ 0; `as` saturates
 fn fmt_secs(secs: f64) -> String {
     fmt_duration(secs.max(0.0) as u64)
 }
@@ -474,8 +475,14 @@ fn fmt_secs(secs: f64) -> String {
 /// whole seconds, mpv gives the real length, and truncating 191.6s printed
 /// `3:11` under a list that said `3:12`. Elapsed still truncates — a clock
 /// should not reach `0:01` before the first second is out.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // clamped ≥ 0; `as` saturates
 fn fmt_secs_rounded(secs: f64) -> String {
     fmt_duration(secs.max(0.0).round() as u64)
+}
+
+/// A count as terminal cells, clamped rather than wrapped as `as u16` would.
+fn cells(n: usize) -> u16 {
+    u16::try_from(n).unwrap_or(u16::MAX)
 }
 
 fn fmt_duration(secs: u64) -> String {
@@ -538,17 +545,16 @@ fn synced_view(
     // rows and highlights as a unit.
     let focus = active
         .and_then(|a| rows.iter().position(|r| r.lyric == a))
-        .unwrap_or(0) as i32;
+        .and_then(|f| i32::try_from(f).ok())
+        .unwrap_or(0);
     let height = i32::from(height);
     let top = focus - (height - 1) / 2 + scroll;
 
     (0..height)
         .map(|i| {
-            let idx = top + i;
-            if idx < 0 || idx as usize >= rows.len() {
+            let Some(row) = usize::try_from(top + i).ok().and_then(|idx| rows.get(idx)) else {
                 return Line::from("");
-            }
-            let row = &rows[idx as usize];
+            };
             let Some(active) = active else {
                 // Intro: nothing is playing yet, so nothing is emphasised.
                 let style = if row.translated {
@@ -4870,7 +4876,9 @@ impl App {
         const KEYS: &[(&str, &str)] = App::KEYMAP;
 
         let width = 46u16.min(screen.width.saturating_sub(4));
-        let height = (KEYS.len() as u16 + 4).min(screen.height.saturating_sub(2));
+        let height = cells(KEYS.len())
+            .saturating_add(4)
+            .min(screen.height.saturating_sub(2));
         let area = screen.centered(Constraint::Length(width), Constraint::Length(height));
 
         frame.render_widget(Clear, area);
@@ -5059,7 +5067,8 @@ impl App {
         // as a rendering accident, art or no art, and the column is otherwise
         // empty: in lyrics mode this panel is something to glance at, not a
         // list to run down.
-        let card_h = if can_draw { cover_h + 1 } else { 0 } + lines.len() as u16;
+        let art_h = if can_draw { cover_h + 1 } else { 0 };
+        let card_h = art_h.saturating_add(cells(lines.len()));
         let mut y = body.y + body.height.saturating_sub(card_h) / 2;
 
         if can_draw {
@@ -5462,7 +5471,7 @@ impl App {
         let height = if naming.is_some() {
             5
         } else {
-            (targets.len().saturating_add(1) as u16)
+            cells(targets.len().saturating_add(1))
                 .saturating_add(4)
                 .clamp(6, area.height.saturating_sub(2))
         };
@@ -5884,7 +5893,9 @@ impl App {
 
         // No timing to follow, so this scrolls from the top under manual control.
         let height = inner.height as usize;
-        let top = (self.lyrics_scroll.max(0) as usize).min(total.saturating_sub(height));
+        let top = usize::try_from(self.lyrics_scroll)
+            .unwrap_or(0)
+            .min(total.saturating_sub(height));
 
         let out: Vec<Line> = rows
             .iter()
@@ -6108,7 +6119,7 @@ impl App {
             .iter()
             .map(|&i| {
                 self.track_row(
-                    Some(&all_songs[i]),
+                    all_songs.get(i),
                     i + 1,
                     num_w,
                     current_pl.map(|pl| (pl, i)) == playing,
@@ -6223,9 +6234,10 @@ impl App {
         let rows: Vec<Row> = filtered
             .iter()
             .map(|&q_pos| {
-                let (pl, song_idx) = queue[q_pos];
                 self.track_row(
-                    self.library.track(pl, song_idx),
+                    queue
+                        .get(q_pos)
+                        .and_then(|&(pl, song_idx)| self.library.track(pl, song_idx)),
                     q_pos + 1,
                     num_w,
                     Some(q_pos) == queue_pos,
@@ -6295,7 +6307,7 @@ impl App {
         // the old `" ".repeat(pad)` collapsed to no gap on narrow terminals.
         let [left, right] = now_playing.layout(&Layout::horizontal([
             Constraint::Fill(1),
-            Constraint::Length(status_w as u16),
+            Constraint::Length(cells(status_w)),
         ]));
 
         let left_line = if let Some(err) = &ast.error {
@@ -6345,7 +6357,7 @@ impl App {
         frame.render_widget(Paragraph::new(Line::from(status)), right);
 
         // ── row 2: elapsed ──────────── bar ──────────── total ──────────────
-        let time_w = elapsed_str.len().max(total_str.len()).max(4) as u16;
+        let time_w = cells(elapsed_str.len().max(total_str.len()).max(4));
         let [elapsed_area, bar_area, total_area] = progress.layout(&Layout::horizontal([
             Constraint::Length(time_w),
             Constraint::Fill(1),
@@ -7043,7 +7055,7 @@ mod tests {
             album_name: album.into(),
             duration: Some(245.0),
             timing_mismatch: false,
-            relevance: id as usize,
+            relevance: usize::try_from(id).unwrap_or(usize::MAX),
             kind: ytm_core::LyricsKind::Plain(vec!["x".into()]),
         }
     }
@@ -7051,7 +7063,7 @@ mod tests {
     /// Renders the picker's rows the way `render_lyrics_picker` does.
     fn draw_picker(w: u16, items: &[TrackLyrics], current: Option<u64>, over: bool) -> Vec<String> {
         let rows = picker_rows(items, current, over, Some(245.0), 30);
-        draw(w, (rows.len() + 2) as u16, |frame| {
+        draw(w, cells(rows.len() + 2), |frame| {
             frame.render_widget(
                 Table::new(
                     rows,
@@ -7258,7 +7270,7 @@ mod tests {
                 let sw: usize = status.iter().map(|x| width_of(&x.content)).sum();
                 let [l, r] = np.layout(&Layout::horizontal([
                     Constraint::Fill(1),
-                    Constraint::Length(sw as u16),
+                    Constraint::Length(cells(sw)),
                 ]));
                 frame.render_widget(
                     Paragraph::new(Line::from(vec![

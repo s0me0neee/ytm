@@ -54,7 +54,7 @@ pub fn measure(file: &Path) -> Option<f64> {
 
 /// The `I:` line of the ebur128 filter's closing summary, which follows every per-frame line.
 fn integrated(log: &str) -> Option<f64> {
-    let summary = &log[log.rfind("Summary:")?..];
+    let (_, summary) = log.rsplit_once("Summary:")?;
     summary
         .lines()
         .find_map(|l| l.trim().strip_prefix("I:"))

@@ -30,13 +30,7 @@
    the errors below stopped stopping it first. Revisit on a newer toolchain. */
 #![allow(clippy::large_futures)]
 #![allow(clippy::arithmetic_side_effects)] // 61 — overflow; the ones that could bite are fixed
-#![allow(clippy::indexing_slicing)] // 22 — panics on a bad index
-#![allow(clippy::string_slice)] // 25 — panics mid-UTF-8 character
-#![allow(clippy::as_conversions)] // 34 — silent truncation
-#![allow(clippy::cast_possible_truncation)] // 12
-#![allow(clippy::cast_possible_wrap)] // 4
-#![allow(clippy::cast_precision_loss)] // 4
-#![allow(clippy::cast_sign_loss)] // 4
+#![allow(clippy::cast_precision_loss)] // 4 — counts into f64, far below 2^52
 #![allow(clippy::missing_errors_doc)] // 26 — `# Errors` sections
 #![allow(clippy::must_use_candidate)] // 71
 #![allow(clippy::missing_const_for_fn)] // 25

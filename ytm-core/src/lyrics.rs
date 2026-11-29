@@ -114,21 +114,15 @@ fn find_at_boundary(hay: &str, needle: &str) -> Option<usize> {
         .next()
         .is_some_and(|c| c.is_ascii_alphanumeric());
 
-    let mut from = 0;
-    while let Some(rel) = hay[from..].find(needle) {
-        let at = from + rel;
+    hay.match_indices(needle).map(|(at, _)| at).find(|&at| {
         // ASCII letters/digits before the marker mean we're mid-word. CJK is
         // allowed, since Japanese titles run the marker straight on.
-        let mid_word = hay[..at]
-            .chars()
-            .next_back()
+        let mid_word = hay
+            .get(..at)
+            .and_then(|before| before.chars().next_back())
             .is_some_and(|c| c.is_ascii_alphanumeric());
-        if !check_prev || !mid_word {
-            return Some(at);
-        }
-        from = at + needle.len();
-    }
-    None
+        !check_prev || !mid_word
+    })
 }
 
 /// Whether `haystack` mentions `word`, using the same ASCII-boundary /
@@ -169,32 +163,35 @@ fn strip_bracketed(title: &str, keywords: &[&str]) -> String {
             '「' => '」',
             _ => '』',
         };
-        let Some(close_rel) = rest[open..].find(close_char) else {
+        let Some((before, (inner, after))) =
+            rest.split_at_checked(open).and_then(|(before, from)| {
+                let pair = from.strip_prefix(open_char)?.split_once(close_char)?;
+                Some((before, pair))
+            })
+        else {
             break; // Unbalanced — leave the remainder alone.
         };
-        let close = open + close_rel;
-        let inner = rest[open + open_char.len_utf8()..close].to_lowercase();
+        let lower = inner.to_lowercase();
 
         let matches = keywords.iter().any(|w| {
             if w.is_ascii() {
                 // Token match, so "hd" doesn't fire inside "shd".
-                inner
+                lower
                     .split(|c: char| !c.is_alphanumeric() && c != '.' && c != '/')
                     .any(|token| token == *w)
             } else {
                 // CJK has no word boundaries to split on.
-                inner.contains(w)
+                lower.contains(w)
             }
         });
 
-        let after_close = close + close_char.len_utf8();
-        out.push_str(&rest[..open]);
+        out.push_str(before);
         if !matches {
-            // `..=close` would slice mid-character: `】` and `」` are 3 bytes,
-            // so the inclusive range ends inside the closing bracket.
-            out.push_str(&rest[open..after_close]);
+            out.push(open_char);
+            out.push_str(inner);
+            out.push(close_char);
         }
-        rest = &rest[after_close..];
+        rest = after;
     }
     out.push_str(rest);
 
@@ -220,9 +217,8 @@ const FIELD_SEPARATORS: &[&str] = &[" - ", " – ", " — ", " / ", "／", " ・
 fn split_field(s: &str) -> Option<(&str, &str)> {
     FIELD_SEPARATORS
         .iter()
-        .filter_map(|sep| s.find(sep).map(|at| (at, sep)))
-        .min_by_key(|&(at, _)| at)
-        .map(|(at, sep)| (&s[..at], &s[at + sep.len()..]))
+        .filter_map(|sep| s.split_once(sep))
+        .min_by_key(|(before, _)| before.len())
 }
 
 /// Reduces a title to just the song's name, discarding cover credits.
@@ -540,6 +536,7 @@ impl StoredLyrics {
     /// instrumental reads back as one rather than as missing. Plain lyrics
     /// are written untimed, which [`Self::from_lrc`] reads back as plain.
     #[must_use]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // clamped ≥ 0; `as` saturates
     pub fn to_lrc(&self) -> String {
         let mut out = format!(
             "[ti:{}]\n[ar:{}]\n[al:{}]\n[lrclib:{}]\n",
@@ -611,6 +608,7 @@ impl StoredLyrics {
 }
 
 /// `[mm:ss.xx]`'s inside, from seconds.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // clamped ≥ 0; `as` saturates
 fn lrc_stamp(at: f64) -> String {
     let centis = (at.max(0.0) * 100.0).round() as u64;
     format!(
@@ -670,6 +668,7 @@ impl TrackLyrics {
     /// words agree but whose timings differ are a real choice, and which of
     /// them scrolls correctly is the whole reason the picker exists; only when
     /// both agree is there nothing left to choose between.
+    #[allow(clippy::cast_possible_truncation)] // only hashed; `as` saturates
     fn content_fingerprint(&self) -> u64 {
         let mut h = DefaultHasher::new();
         match &self.kind {
@@ -900,7 +899,7 @@ fn typical_line_count(items: &[TrackLyrics], want: Option<f64>) -> Option<usize>
         return None;
     }
     counts.sort_unstable();
-    Some(counts[counts.len() / 2])
+    counts.get(counts.len() / 2).copied()
 }
 
 /// Whether `c` holds markedly less of the song than its peers do.
@@ -924,24 +923,17 @@ fn credits_artist(record_lower: &str, artist: &str) -> bool {
     if artist.is_empty() {
         return false;
     }
-    let mut from = 0;
-    while let Some(rel) = record_lower[from..].find(artist) {
-        let at = from + rel;
-        let end = at + artist.len();
-        let before_ok = record_lower[..at]
-            .chars()
-            .next_back()
+    record_lower.match_indices(artist).any(|(at, _)| {
+        let before_ok = record_lower
+            .get(..at)
+            .and_then(|before| before.chars().next_back())
             .is_none_or(|c| !c.is_ascii_alphanumeric());
-        let after_ok = record_lower[end..]
-            .chars()
-            .next()
+        let after_ok = record_lower
+            .get(at + artist.len()..)
+            .and_then(|after| after.chars().next())
             .is_none_or(|c| !c.is_ascii_alphanumeric());
-        if before_ok && after_ok {
-            return true;
-        }
-        from = end;
-    }
-    false
+        before_ok && after_ok
+    })
 }
 
 /// Drops every record whose lyrics duplicate one already in the list.
@@ -1445,7 +1437,7 @@ mod tests {
         TrackLyrics {
             id,
             timing_mismatch: false,
-            relevance: id as usize,
+            relevance: usize::try_from(id).unwrap_or(usize::MAX),
             track_name: "Echo".into(),
             artist_name: "Crusher-P".into(),
             album_name: String::new(),
@@ -2000,7 +1992,7 @@ mod tests {
         assert!(out.is_err());
         assert_eq!(
             calls.get(),
-            MAX_RETRIES as i32 + 1,
+            MAX_RETRIES.cast_signed() + 1,
             "a server that stays down must not be hammered"
         );
     }

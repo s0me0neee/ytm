@@ -505,12 +505,14 @@ impl Player {
         if n == 0 {
             return;
         }
-        let pos = match self.queue_pos {
-            Some(p) => ((p as i64 + delta).rem_euclid(n as i64)) as usize,
-            None => 0,
+        let pos = self
+            .queue_pos
+            .and_then(|p| stepped(p, delta, n))
+            .unwrap_or(0);
+        let Some(&(pl, song)) = self.queue.get(pos) else {
+            return;
         };
         self.queue_pos = Some(pos);
-        let (pl, song) = self.queue[pos];
         log::info!("advance_queue: delta={delta} pos={pos} pl={pl} song={song}");
         self.do_play(library, pl, song);
     }
@@ -707,7 +709,7 @@ impl Player {
     #[must_use]
     pub fn upcoming(&self, n: usize) -> &[TrackRef] {
         let (from, to) = upcoming_range(self.queue.len(), self.queue_pos, n);
-        &self.queue[from..to]
+        self.queue.get(from..to).unwrap_or_default()
     }
 
     /// Empties the queue and stops playback. The queue is the only thing that
@@ -995,6 +997,13 @@ impl Player {
     }
 }
 
+/// `pos` moved `delta` places round a queue of `len`, wrapping at both ends.
+fn stepped(pos: usize, delta: i64, len: usize) -> Option<usize> {
+    let len = i64::try_from(len).ok().filter(|&l| l > 0)?;
+    let moved = i64::try_from(pos).ok()?.checked_add(delta)?;
+    usize::try_from(moved.rem_euclid(len)).ok()
+}
+
 /// Entries after `pos` in a queue of `len`; all of them when nothing plays.
 fn remaining_after(len: usize, pos: Option<usize>) -> usize {
     pos.map_or(len, |p| len.saturating_sub(p.saturating_add(1)))
@@ -1045,6 +1054,14 @@ mod tests {
         assert_eq!(upcoming_range(10, Some(9), 3), (10, 10));
         assert_eq!(upcoming_range(10, None, 3), (0, 3));
         assert_eq!(upcoming_range(0, None, 3), (0, 0));
+    }
+
+    #[test]
+    fn stepping_wraps_round_both_ends() {
+        assert_eq!(stepped(9, 1, 10), Some(0));
+        assert_eq!(stepped(0, -1, 10), Some(9));
+        assert_eq!(stepped(3, -14, 10), Some(9));
+        assert_eq!(stepped(0, 1, 0), None);
     }
 
     /// Only the decision is tested here: building a [`Player`] would boot

@@ -93,6 +93,7 @@ pub fn fit_cells(max_cols: u16, max_rows: u16, aspect: (u32, u32)) -> (u16, u16)
     fit_cells_for(max_cols, max_rows, aspect, cell_size())
 }
 
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // rows is 1..=max_rows, a u16
 fn fit_cells_for(
     max_cols: u16,
     max_rows: u16,
@@ -149,26 +150,18 @@ pub fn supported() -> bool {
 /// to audit, pin and keep.
 fn base64(data: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let sextet = |n: u32, shift: u32| {
+        let i = usize::try_from((n >> shift) & 63).unwrap_or(0);
+        TABLE.get(i).map_or('=', |&s| char::from(s))
+    };
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for group in data.chunks(3) {
-        let b = [
-            group[0],
-            group.get(1).copied().unwrap_or(0),
-            group.get(2).copied().unwrap_or(0),
-        ];
-        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-        out.push(TABLE[(n >> 18) as usize & 63] as char);
-        out.push(TABLE[(n >> 12) as usize & 63] as char);
-        out.push(if group.len() > 1 {
-            TABLE[(n >> 6) as usize & 63] as char
-        } else {
-            '='
-        });
-        out.push(if group.len() > 2 {
-            TABLE[n as usize & 63] as char
-        } else {
-            '='
-        });
+        let byte = |k: usize| u32::from(group.get(k).copied().unwrap_or(0));
+        let n = (byte(0) << 16) | (byte(1) << 8) | byte(2);
+        out.push(sextet(n, 18));
+        out.push(sextet(n, 12));
+        out.push(if group.len() > 1 { sextet(n, 6) } else { '=' });
+        out.push(if group.len() > 2 { sextet(n, 0) } else { '=' });
     }
     out
 }
@@ -303,8 +296,8 @@ mod tests {
         assert_eq!(base64(&[0x00, 0x00, 0x00]), "AAAA");
         assert_eq!(base64(&[0xFF, 0xFF, 0xFF]), "////");
         // Every length remainder, at size.
-        for n in 1..=9 {
-            let data: Vec<u8> = (0..n).map(|i| i as u8).collect();
+        for n in 1..=9u8 {
+            let data: Vec<u8> = (0..n).collect();
             let encoded = base64(&data);
             assert_eq!(encoded.len(), data.len().div_ceil(3) * 4, "n={n}");
             assert!(encoded.is_ascii());

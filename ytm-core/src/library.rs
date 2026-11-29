@@ -379,6 +379,7 @@ impl Library {
     /// search doesn't accumulate copies.
     pub fn place_search_result(&mut self, track: Track) -> (usize, usize) {
         let pl_idx = self.search_playlist_index();
+        #[allow(clippy::indexing_slicing)] // just found or pushed
         let entry = &mut self.entries[pl_idx];
         if let Some(video_id) = track.video_id.as_deref()
             && let Some(song_idx) = entry
@@ -401,6 +402,7 @@ impl Library {
     /// already hold [`crate::player::MAX_SEARCH_TRACKS`].
     pub fn place_off_library(&mut self, tracks: Vec<Track>) -> Vec<(usize, usize)> {
         let pl_idx = self.search_playlist_index();
+        #[allow(clippy::indexing_slicing)] // just found or pushed
         let entry = &mut self.entries[pl_idx];
         let mut filed: std::collections::HashMap<String, usize> = entry
             .songs

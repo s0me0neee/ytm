@@ -11,11 +11,6 @@ unit of that work. Everything not named stays denied, so the gate is real
 for new code while the backlog is open. The one `expect` this surfaced is
 gone rather than exempted — it is now an ordinary mutable borrow. */
 #![allow(clippy::arithmetic_side_effects)] // 58 — overflow
-#![allow(clippy::indexing_slicing)] // 8 — panics on a bad index
-#![allow(clippy::as_conversions)] // 45 — silent truncation
-#![allow(clippy::cast_possible_truncation)] // 10
-#![allow(clippy::cast_possible_wrap)] // 1
-#![allow(clippy::cast_sign_loss)] // 7
 #![allow(clippy::missing_const_for_fn)] // 4
 #![allow(clippy::needless_pass_by_value)] // 1
 #![allow(clippy::needless_pass_by_ref_mut)] // 3
