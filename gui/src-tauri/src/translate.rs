@@ -7,10 +7,11 @@ use ytm_core::translate;
 
 use crate::state::AppState;
 
-/// What the frontend needs to know about `config.toml` -- read once at
-/// startup, same as the TUI reads it.
+/// What the lyrics view needs to know about `config.toml`; asked again when
+/// the settings page saves (`config-changed`).
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub struct ConfigView {
     /// Seconds to shift every lyric line by. Applied to the clock handed to
     /// the active-line search, never to the cached records.
@@ -24,14 +25,16 @@ pub struct ConfigView {
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)] // tauri::command requires State by value
 pub fn get_config(state: State<'_, AppState>) -> ConfigView {
+    let config = state.config();
     ConfigView {
-        lyrics_offset: state.config.lyrics.offset,
-        translate_to: state.config.lyrics.translate_to.clone(),
-        ai_available: state.config.lyrics.ai_available(),
+        lyrics_offset: config.lyrics.offset,
+        translate_to: config.lyrics.translate_to.clone(),
+        ai_available: config.lyrics.ai_available(),
     }
 }
 
 #[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub struct TranslationView {
     /// One entry per input line, empty where nothing could be translated.
     pub lines: Vec<String>,
@@ -59,7 +62,7 @@ pub async fn translate_lyrics(
     force: bool,
 ) -> Result<TranslationView, String> {
     crate::state::off_main(&state, move |state| {
-        let backend = state.config.lyrics.backend(use_ai);
+        let backend = state.config().lyrics.backend(use_ai);
         if backend.to.is_empty() {
             return Err("no translation language is configured".to_string());
         }
@@ -72,7 +75,10 @@ pub async fn translate_lyrics(
                 .get(record_id, &backend.to)
                 .map(<[String]>::to_vec);
             if let Some(lines) = cached {
-                return Ok(TranslationView { lines, model: String::new() });
+                return Ok(TranslationView {
+                    lines,
+                    model: String::new(),
+                });
             }
         }
 
@@ -93,7 +99,10 @@ pub async fn translate_lyrics(
             }
         }
 
-        Ok(TranslationView { lines: done.lines, model: done.model })
+        Ok(TranslationView {
+            lines: done.lines,
+            model: done.model,
+        })
     })
     .await
 }

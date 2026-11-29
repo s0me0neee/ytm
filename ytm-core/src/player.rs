@@ -147,6 +147,33 @@ pub struct Player {
     /// derives something from the queue — the filtered view, say — can tell
     /// whether its answer still holds without walking the queue to find out.
     revision: u64,
+    /// Downloaded songs' files, by video id.
+    local: std::collections::HashMap<String, std::path::PathBuf>,
+    /// Online, play a downloaded song from its file rather than stream it.
+    play_downloads: bool,
+    /// No network this session: a download is the only way to play anything.
+    offline: bool,
+}
+
+/// Where a song plays from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    File(std::path::PathBuf),
+    /// Streamed, with the file to fall back on if the stream can't be had.
+    Stream(Option<std::path::PathBuf>),
+    /// Offline with nothing downloaded: not playable.
+    Unavailable,
+}
+
+/// The choice [`Player`] makes for each song, apart so it can be tested without mpv.
+#[must_use]
+pub fn source(file: Option<&std::path::Path>, play_downloads: bool, offline: bool) -> Source {
+    match file {
+        Some(f) if offline || play_downloads => Source::File(f.to_path_buf()),
+        Some(f) => Source::Stream(Some(f.to_path_buf())),
+        None if offline => Source::Unavailable,
+        None => Source::Stream(None),
+    }
 }
 
 impl Player {
@@ -170,7 +197,68 @@ impl Player {
             muted: false,
             pre_mute_vol: 80,
             revision: 0,
+            local: std::collections::HashMap::new(),
+            play_downloads: true,
+            offline: false,
         }
+    }
+
+    // ── downloads ────────────────────────────────────────────────────────────
+
+    /// Every downloaded song's file, replacing what was known.
+    pub fn set_downloads(
+        &mut self,
+        files: std::collections::HashMap<String, crate::download::Local>,
+    ) {
+        self.local.clear();
+        for (id, local) in files {
+            self.set_download(&id, Some(local));
+        }
+    }
+
+    /// One song downloaded, or (`None`) its download deleted.
+    pub fn set_download(&mut self, video_id: &str, file: Option<crate::download::Local>) {
+        match file {
+            // The loudness goes to the engine, the one place it is read.
+            Some(f) => {
+                if let Some(lufs) = f.loudness {
+                    self.audio.remember_loudness(video_id, lufs);
+                }
+                self.local.insert(video_id.to_string(), f.path);
+            }
+            None => {
+                self.local.remove(video_id);
+            }
+        }
+    }
+
+    pub const fn set_play_downloads(&mut self, on: bool) {
+        self.play_downloads = on;
+    }
+
+    #[must_use]
+    pub const fn play_downloads(&self) -> bool {
+        self.play_downloads
+    }
+
+    pub const fn set_offline(&mut self, offline: bool) {
+        self.offline = offline;
+    }
+
+    #[must_use]
+    pub const fn is_offline(&self) -> bool {
+        self.offline
+    }
+
+    /// Where `video_id` would play from now.
+    #[must_use]
+    pub fn source_of(&self, video_id: &str) -> Source {
+        let file = self
+            .local
+            .get(video_id)
+            .map(std::path::PathBuf::as_path)
+            .filter(|f| f.is_file());
+        source(file, self.play_downloads, self.offline)
     }
 
     // ── accessors ────────────────────────────────────────────────────────────
@@ -233,7 +321,8 @@ impl Player {
 
     /// Warm the CDN URL cache for `video_id` ahead of an expected `play`/`resume`.
     pub fn prefetch(&self, video_id: &str) {
-        if !video_id.is_empty() {
+        // A file needs no URL, and offline there is nothing to resolve one with.
+        if !video_id.is_empty() && matches!(self.source_of(video_id), Source::Stream(_)) {
             self.audio.send(Cmd::Prefetch(video_id.to_string()));
         }
     }
@@ -314,6 +403,16 @@ impl Player {
     /// rounding it into a relative hop would cost up to half a second.
     pub fn seek_to(&self, secs: f64) {
         self.audio.send(Cmd::SeekAbs(secs.max(0.0)));
+    }
+
+    /// The output stage, changed while running: limiter, normalising, Premium streaming.
+    pub fn set_audio(&self, cfg: crate::config::Audio) {
+        self.audio.send(Cmd::Audio(cfg));
+    }
+
+    /// The signed-in client each song's loudness is asked for through.
+    pub fn set_client(&self, client: std::sync::Arc<ytmusicapi::YTMusicClient>) {
+        self.audio.set_client(client);
     }
 
     /// Sets the volume (0-100) and clears mute.
@@ -406,12 +505,14 @@ impl Player {
         if n == 0 {
             return;
         }
-        let pos = match self.queue_pos {
-            Some(p) => ((p as i64 + delta).rem_euclid(n as i64)) as usize,
-            None => 0,
+        let pos = self
+            .queue_pos
+            .and_then(|p| stepped(p, delta, n))
+            .unwrap_or(0);
+        let Some(&(pl, song)) = self.queue.get(pos) else {
+            return;
         };
         self.queue_pos = Some(pos);
-        let (pl, song) = self.queue[pos];
         log::info!("advance_queue: delta={delta} pos={pos} pl={pl} song={song}");
         self.do_play(library, pl, song);
     }
@@ -559,7 +660,9 @@ impl Player {
     /// or a list of results played from one of its rows. Shuffles as
     /// [`Player::play`] does.
     pub fn play_list(&mut self, library: &Library, refs: Vec<TrackRef>, start: usize) {
-        let Some(&first) = refs.get(start) else { return };
+        let Some(&first) = refs.get(start) else {
+            return;
+        };
         self.queue = refs;
         self.revision += 1;
         self.unshuffled = None;
@@ -606,7 +709,7 @@ impl Player {
     #[must_use]
     pub fn upcoming(&self, n: usize) -> &[TrackRef] {
         let (from, to) = upcoming_range(self.queue.len(), self.queue_pos, n);
-        &self.queue[from..to]
+        self.queue.get(from..to).unwrap_or_default()
     }
 
     /// Empties the queue and stops playback. The queue is the only thing that
@@ -812,7 +915,17 @@ impl Player {
                 // state again within microseconds and the audio thread will
                 // not have woken. See [`AudioEngine::begin_track`].
                 self.audio.begin_track(&id);
-                self.audio.send(Cmd::Play(id));
+                match self.source_of(&id) {
+                    Source::File(f) => self.audio.send(Cmd::PlayFile(id, f)),
+                    Source::Stream(fallback) => self.audio.send(Cmd::Play(id, fallback)),
+                    // Reached by skipping onto a song that isn't downloaded;
+                    // the frontends list none offline, so this is a safety net.
+                    Source::Unavailable => {
+                        log::warn!("do_play: offline and {id} isn't downloaded — not played");
+                        self.audio
+                            .set_error("Not downloaded — unavailable offline".to_string());
+                    }
+                }
                 self.audio.send(Cmd::Volume(self.volume));
             }
             _ => log::warn!("do_play: videoId missing — no Play sent"),
@@ -884,6 +997,13 @@ impl Player {
     }
 }
 
+/// `pos` moved `delta` places round a queue of `len`, wrapping at both ends.
+fn stepped(pos: usize, delta: i64, len: usize) -> Option<usize> {
+    let len = i64::try_from(len).ok().filter(|&l| l > 0)?;
+    let moved = i64::try_from(pos).ok()?.checked_add(delta)?;
+    usize::try_from(moved.rem_euclid(len)).ok()
+}
+
 /// Entries after `pos` in a queue of `len`; all of them when nothing plays.
 fn remaining_after(len: usize, pos: Option<usize>) -> usize {
     pos.map_or(len, |p| len.saturating_sub(p.saturating_add(1)))
@@ -898,6 +1018,25 @@ fn upcoming_range(len: usize, pos: Option<usize>, n: usize) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_download_plays_from_disk_unless_streaming_was_chosen() {
+        let f = std::path::Path::new("/m/a.opus");
+        assert_eq!(source(Some(f), true, false), Source::File(f.to_path_buf()));
+        // Streaming by choice keeps the file to fall back on.
+        assert_eq!(
+            source(Some(f), false, false),
+            Source::Stream(Some(f.to_path_buf()))
+        );
+        assert_eq!(source(None, true, false), Source::Stream(None));
+    }
+
+    #[test]
+    fn offline_only_a_download_plays_whatever_was_chosen() {
+        let f = std::path::Path::new("/m/a.opus");
+        assert_eq!(source(Some(f), false, true), Source::File(f.to_path_buf()));
+        assert_eq!(source(None, true, true), Source::Unavailable);
+    }
 
     #[test]
     fn remaining_counts_what_is_left_after_the_playing_entry() {
@@ -915,6 +1054,14 @@ mod tests {
         assert_eq!(upcoming_range(10, Some(9), 3), (10, 10));
         assert_eq!(upcoming_range(10, None, 3), (0, 3));
         assert_eq!(upcoming_range(0, None, 3), (0, 0));
+    }
+
+    #[test]
+    fn stepping_wraps_round_both_ends() {
+        assert_eq!(stepped(9, 1, 10), Some(0));
+        assert_eq!(stepped(0, -1, 10), Some(9));
+        assert_eq!(stepped(3, -14, 10), Some(9));
+        assert_eq!(stepped(0, 1, 0), None);
     }
 
     /// Only the decision is tested here: building a [`Player`] would boot

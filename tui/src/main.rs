@@ -1,21 +1,16 @@
 /* Held to the same `deny`-level list as `ytm-core`, and likewise never
-   actually passing it: in the monorepo the table was `[workspace.lints]`,
-   which a member only inherits by saying `[lints] workspace = true`, and only
-   `gui/src-tauri` ever did; in the standalone split it is inline and has been
-   failing since that repo was created. See the longer note in `ytm-core`'s
-   `lib.rs`.
+actually passing it: in the monorepo the table was `[workspace.lints]`,
+which a member only inherits by saying `[lints] workspace = true`, and only
+`gui/src-tauri` ever did; in the standalone split it is inline and has been
+failing since that repo was created. See the longer note in `ytm-core`'s
+`lib.rs`.
 
-   158 findings here, listed rather than quietly dropped: each line is a
-   category still to burn down, with what it costs, and deleting a line is the
-   unit of that work. Everything not named stays denied, so the gate is real
-   for new code while the backlog is open. The one `expect` this surfaced is
-   gone rather than exempted — it is now an ordinary mutable borrow. */
+158 findings here, listed rather than quietly dropped: each line is a
+category still to burn down, with what it costs, and deleting a line is the
+unit of that work. Everything not named stays denied, so the gate is real
+for new code while the backlog is open. The one `expect` this surfaced is
+gone rather than exempted — it is now an ordinary mutable borrow. */
 #![allow(clippy::arithmetic_side_effects)] // 58 — overflow
-#![allow(clippy::indexing_slicing)] // 8 — panics on a bad index
-#![allow(clippy::as_conversions)] // 45 — silent truncation
-#![allow(clippy::cast_possible_truncation)] // 10
-#![allow(clippy::cast_possible_wrap)] // 1
-#![allow(clippy::cast_sign_loss)] // 7
 #![allow(clippy::missing_const_for_fn)] // 4
 #![allow(clippy::needless_pass_by_value)] // 1
 #![allow(clippy::needless_pass_by_ref_mut)] // 3
@@ -38,6 +33,7 @@ use simplelog::{Config, LevelFilter, WriteLogger};
 use std::fs::File;
 use std::sync::Arc;
 
+use ytm_core::download::{self, Downloads};
 use ytm_core::{Session, library, persistence, session, shutdown};
 
 #[hotpath::main]
@@ -79,8 +75,16 @@ fn main() -> anyhow::Result<()> {
         renewed = true;
     }
 
+    let result = run(&session, &rt, renewed);
+    // The Premium token server, if this run started one, whichever way it ended.
+    ytm_core::premium::stop_server();
+    result
+}
+
+/// Starts, and starts again after each renewal, until the TUI quits.
+fn run(session: &Session, rt: &tokio::runtime::Runtime, mut renewed: bool) -> anyhow::Result<()> {
     loop {
-        match start(&session, &rt, !renewed)? {
+        match start(session, rt, !renewed)? {
             app::Exit::Quit => return Ok(()),
             app::Exit::Reauth => {
                 session.reauth()?;
@@ -119,25 +123,42 @@ fn start(
     };
 
     let playlists = match rt.block_on(library::get_playlists(&yt)) {
-        Ok(p) => p,
+        Ok(p) => Some(p),
         Err(ytm_core::Error::SessionExpired) => {
             session.reauth()?;
             yt = session.build_client()?;
-            rt.block_on(library::get_playlists(&yt))?
+            Some(rt.block_on(library::get_playlists(&yt))?)
+        }
+        // No network, most likely. With something downloaded there is still
+        // music to play, so start offline rather than not at all.
+        Err(e) if !Downloads::load().items.is_empty() => {
+            log::warn!("get_playlists failed ({e}) — starting offline");
+            None
         }
         Err(e) => return Err(e.into()),
     };
+    let offline = playlists.is_none();
 
     let yt = Arc::new(yt);
 
     // Spawn per-playlist song fetches in the background so the TUI starts
     // immediately rather than waiting for all network calls to complete. The
     // fetcher outlives them: `r` on a playlist whose fetch failed asks again.
-    let (fetcher, songs_rx) =
-        library::LibraryFetcher::new(rt.handle(), Arc::clone(&yt), &playlists);
+    // Offline it is given nothing to fetch: the library is already whole.
+    let (fetcher, songs_rx) = library::LibraryFetcher::new(
+        rt.handle(),
+        Arc::clone(&yt),
+        playlists.as_deref().unwrap_or_default(),
+    );
 
     let saved_queue = persistence::load_queue();
-    let lib = library::Library::new(playlists);
+    let lib = match playlists {
+        Some(playlists) => library::Library::new(playlists),
+        None => download::offline_library(
+            persistence::load_library().unwrap_or_default(),
+            &Downloads::load(),
+        ),
+    };
     // Read after `Session::new` has ensured the file exists.
     let config = ytm_core::Config::load();
 
@@ -151,6 +172,7 @@ fn start(
         rt.handle().clone(),
         config,
         auto_reauth && session::can_auto_reauth(),
+        offline,
     )
     .run();
 

@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useRef } from "react";
-import { ChevronDown, ChevronUp, Heart, MoreHorizontal, Play } from "lucide-react";
+import { ArrowDownToLine, ChevronDown, ChevronUp, Heart, MoreHorizontal, Play } from "lucide-react";
 import { useActions, useAppState, type TrackMenuExtras } from "../context";
 import type { Artist, Target, Track } from "../types";
 import { openMenuFrom, useMenu } from "./Menu";
@@ -114,6 +114,8 @@ interface TrackRowProps {
   number: string | number;
   play: PlayState;
   liked: boolean;
+  /** `"done"` once on disk, the percent while downloading, `null` otherwise. */
+  download: "done" | number | null;
   onPlay: (i: number) => void;
   onSelect: (el: HTMLElement) => void;
   onMenu: (e: React.MouseEvent<HTMLElement>, i: number) => void;
@@ -128,6 +130,7 @@ const TrackRow = memo(function TrackRow({
   number,
   play,
   liked,
+  download,
   onPlay,
   onSelect,
   onMenu,
@@ -219,7 +222,14 @@ const TrackRow = memo(function TrackRow({
             <Heart size={14} fill={liked ? "currentColor" : "none"} />
           </button>
         )}
-        <span className="w-10 text-right font-mono text-meta text-ink-faint tabular-nums">{t.duration ?? ""}</span>
+        {download === "done" && (
+          <span className="text-ink-faint" title="Downloaded" aria-label="Downloaded">
+            <ArrowDownToLine size={13} />
+          </span>
+        )}
+        <span className="w-10 text-right font-mono text-meta text-ink-faint tabular-nums">
+          {typeof download === "number" ? `${Math.round(download)}%` : (t.duration ?? "")}
+        </span>
         <button
           className="track-more text-ink-dim hover:text-ink"
           aria-label="More"
@@ -249,7 +259,7 @@ interface TrackListProps {
 }
 
 export const TrackList = memo(function TrackList({ tracks, variant, onPlay, targetOf, extrasOf, offset = 0, numbers }: TrackListProps) {
-  const { currentTrackId, paused, liked } = useAppState();
+  const { currentTrackId, paused, liked, downloads } = useAppState();
   const { menus, prefetch } = useActions();
   const menu = useMenu();
   // Selection is a DOM attribute rather than state: moving it touches two elements, not a list re-render.
@@ -280,7 +290,7 @@ export const TrackList = memo(function TrackList({ tracks, variant, onPlay, targ
   const onHover = useCallback((i: number) => prefetch(latest.current.targetOf(i)), [prefetch]);
 
   return (
-    <ul className="@container select-none" role="list">
+    <ul className="stagger @container select-none" role="list">
       {tracks.map((t, i) => {
         const isPlaying = Boolean(t.video_id) && t.video_id === currentTrackId;
         return (
@@ -292,6 +302,13 @@ export const TrackList = memo(function TrackList({ tracks, variant, onPlay, targ
             number={numbers?.[i] ?? i + 1 + offset}
             play={isPlaying ? (paused ? "paused" : "playing") : "none"}
             liked={Boolean(t.video_id && liked.has(t.video_id))}
+            download={
+              !t.video_id
+                ? null
+                : downloads.downloaded.has(t.video_id)
+                  ? "done"
+                  : (downloads.progress.get(t.video_id) ?? null)
+            }
             onPlay={onPlay}
             onSelect={onSelect}
             onMenu={onMenu}

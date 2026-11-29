@@ -301,7 +301,10 @@ fn numbered(lines: &[String], seen: &HashMap<&str, usize>) -> String {
             continue;
         }
         let Some(&i) = seen.get(text) else { continue };
-        if std::mem::replace(&mut written[i], true) {
+        if written
+            .get_mut(i)
+            .is_none_or(|w| std::mem::replace(w, true))
+        {
             continue;
         }
         if !out.is_empty() && gap {
@@ -337,18 +340,24 @@ pub async fn translate(lines: &[String], to: &str, ai: &Ai) -> Result<Vec<String
     // emitted no text block at all, and took 80s to fail. Off: 3.7s, 541
     // tokens. Nothing here needs deliberation; alignment is a rule, not a
     // judgement. Both providers accept the field.
-    let mut body = json!({
-        "model": ai.model,
-        "max_tokens": max_tokens,
-        "thinking": { "type": "disabled" },
-        "messages": [{ "role": "user", "content": user }],
-    });
+    let mut body = serde_json::Map::new();
+    body.insert("model".into(), json!(ai.model));
+    body.insert("max_tokens".into(), json!(max_tokens));
+    body.insert("thinking".into(), json!({ "type": "disabled" }));
+    body.insert(
+        "messages".into(),
+        json!([{ "role": "user", "content": user }]),
+    );
     if ai.provider.structured_output() {
-        body["output_config"] = json!({ "format": { "type": "json_schema", "schema": schema() } });
+        body.insert(
+            "output_config".into(),
+            json!({ "format": { "type": "json_schema", "schema": schema() } }),
+        );
     } else {
         system.push_str(JSON_ONLY);
     }
-    body["system"] = json!(system);
+    body.insert("system".into(), json!(system));
+    let body = Value::Object(body);
 
     // DeepSeek's compatible endpoint takes the bearer form; Anthropic's takes
     // its own header and rejects a request carrying both.
@@ -408,7 +417,9 @@ pub async fn translate(lines: &[String], to: &str, ai: &Ai) -> Result<Vec<String
     Ok(lines
         .iter()
         .map(|line| {
-            seen.get(line.trim()).map_or_default(|i| done[*i].clone())
+            seen.get(line.trim())
+                .and_then(|i| done.get(*i).cloned())
+                .unwrap_or_default()
         })
         .collect())
 }
@@ -445,7 +456,7 @@ fn api_error(body: &str) -> String {
 /// preamble around it. A no-op where the shape was constrained by the API.
 fn json_object(text: &str) -> &str {
     match (text.find('{'), text.rfind('}')) {
-        (Some(start), Some(end)) if start < end => &text[start..=end],
+        (Some(start), Some(end)) if start < end => text.get(start..=end).unwrap_or(text),
         _ => text,
     }
 }
@@ -492,7 +503,7 @@ fn unquote_indices(text: &str) -> String {
         let spaced = tail.trim_start();
         let after = spaced.trim_start_matches(|c: char| c.is_ascii_digit());
         let had_digits = after.len() < spaced.len();
-        out.push_str(&tail[..tail.len() - after.len()]);
+        out.push_str(tail.strip_suffix(after).unwrap_or_default());
         rest = match after.strip_prefix('"') {
             Some(unquoted) if had_digits => unquoted,
             _ => after,
@@ -526,14 +537,18 @@ fn place(text: &str, order: &[&str]) -> Result<Vec<String>, String> {
     let mut out = vec![String::new(); order.len()];
     let mut filled = vec![false; order.len()];
     for entry in reply.lines {
-        let Some(line) = order.get(entry.index) else {
+        let (Some(line), Some(was_filled), Some(slot)) = (
+            order.get(entry.index),
+            filled.get_mut(entry.index),
+            out.get_mut(entry.index),
+        ) else {
             return Err(format!(
                 "reply indexed line {} of {}",
                 entry.index,
                 order.len()
             ));
         };
-        if std::mem::replace(&mut filled[entry.index], true) {
+        if std::mem::replace(was_filled, true) {
             return Err(format!("reply repeated line {}", entry.index));
         }
         if !echoes(&entry.source, line) {
@@ -544,7 +559,7 @@ fn place(text: &str, order: &[&str]) -> Result<Vec<String>, String> {
                 snippet(line)
             ));
         }
-        out[entry.index] = entry.text.trim().to_string();
+        *slot = entry.text.trim().to_string();
     }
 
     let missing = filled.iter().filter(|f| !**f).count();
@@ -609,7 +624,10 @@ mod tests {
         // ceiling, so this also proves the ceiling side of the clamp.
         assert_eq!(max_tokens_for(200, Provider::Anthropic), 32000);
         // Under the ceiling: the floor doesn't clip it.
-        assert_eq!(max_tokens_for(60, Provider::Anthropic), 60 * TOKENS_PER_LINE);
+        assert_eq!(
+            max_tokens_for(60, Provider::Anthropic),
+            60 * TOKENS_PER_LINE
+        );
     }
 
     #[test]

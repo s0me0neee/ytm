@@ -47,7 +47,7 @@ export const HomeView = memo(function HomeView({
       <h1 className="px-3 pt-1 pb-5 text-title font-bold tracking-tight text-ink">{greeting()}</h1>
 
       {tiles.length > 0 && (
-        <div className="mb-8 grid grid-cols-[repeat(auto-fill,minmax(14rem,1fr))] gap-2 px-3">
+        <div className="stagger mb-8 grid grid-cols-[repeat(auto-fill,minmax(14rem,1fr))] gap-2 px-3">
           {tiles.map(({ p, i }) => (
             <div key={p.playlist_id} className="group relative min-w-0" onContextMenu={(e) => menu.show(e, menus.playlist(i))}>
               <button
@@ -61,7 +61,7 @@ export const HomeView = memo(function HomeView({
                 <button
                   onClick={() => void call("play_target", { target: { kind: "library", playlist: i, song: 0 } })}
                   aria-label={`Play ${p.title}`}
-                  className="absolute top-1/2 right-2 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-full bg-accent text-white opacity-0 group-hover:opacity-100 hover:bg-accent-2 focus-visible:opacity-100"
+                  className="absolute top-1/2 right-2 flex h-8 w-8 -translate-y-1/2 scale-75 items-center justify-center rounded-full bg-accent text-white opacity-0 group-hover:scale-100 group-hover:opacity-100 hover:bg-accent-2 focus-visible:scale-100 focus-visible:opacity-100"
                 >
                   <Play size={13} fill="currentColor" />
                 </button>
@@ -79,7 +79,7 @@ export const HomeView = memo(function HomeView({
       )}
 
       {shelf.length > 0 && (
-        <Shelf title="Recently played" rowClassName="flex gap-2 px-1 pb-6">
+        <Shelf title="Recently played" rowClassName="stagger flex gap-2 px-1 pb-6">
           {shelf.map((p, i) => {
             const t = p.track;
             const isPlaying = Boolean(t.video_id) && t.video_id === currentTrackId;

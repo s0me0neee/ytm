@@ -17,17 +17,20 @@ use ratatui::{
 use throbber_widgets_tui::{Throbber, ThrobberState};
 
 use ytm_core::browse::{self, AlbumPage, Card, CardKind, Page, PageMsg};
+use ytm_core::download::{DownloadMsg, Downloader, Downloads};
 use ytm_core::library::{LibraryFetcher, SongBatch, moved_indices};
 use ytm_core::lyrics::{self, LyricsMsg, LyricsQuery, LyricsService, TrackLyrics};
 use ytm_core::persistence::{self, LyricsOverrides, QueueState, RestoreOutcome};
 use ytm_core::radio::{self, RadioMsg, Station};
-use ytm_core::search::{self, Edit, EditRequest, ResultKind, SearchMsg, SearchPage};
+use ytm_core::search::{self, Edit, EditRequest, ResultKind, SearchMsg, SearchPage, Suggestions};
 use ytm_core::{
     AppendOutcome, AudioState, Cover, CoverMsg, Library, MediaCmd, MediaControls, NowPlaying,
     PlayState, Player, Playlist, RemoveOutcome, Track, TrackInfo, TranslateMsg,
 };
 
 use crate::kitty;
+
+mod downloads;
 
 // ── theme ────────────────────────────────────────────────────────────────────
 
@@ -461,6 +464,7 @@ fn truncate_line(text: &str, max: usize) -> String {
 
 /// `m:ss`, or `h:mm:ss` past an hour — the old form printed a 70-minute track
 /// as `70:11` and clipped anything over 100 minutes.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // clamped ≥ 0; `as` saturates
 fn fmt_secs(secs: f64) -> String {
     fmt_duration(secs.max(0.0) as u64)
 }
@@ -471,8 +475,14 @@ fn fmt_secs(secs: f64) -> String {
 /// whole seconds, mpv gives the real length, and truncating 191.6s printed
 /// `3:11` under a list that said `3:12`. Elapsed still truncates — a clock
 /// should not reach `0:01` before the first second is out.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // clamped ≥ 0; `as` saturates
 fn fmt_secs_rounded(secs: f64) -> String {
     fmt_duration(secs.max(0.0).round() as u64)
+}
+
+/// A count as terminal cells, clamped rather than wrapped as `as u16` would.
+fn cells(n: usize) -> u16 {
+    u16::try_from(n).unwrap_or(u16::MAX)
 }
 
 fn fmt_duration(secs: u64) -> String {
@@ -535,17 +545,16 @@ fn synced_view(
     // rows and highlights as a unit.
     let focus = active
         .and_then(|a| rows.iter().position(|r| r.lyric == a))
-        .unwrap_or(0) as i32;
+        .and_then(|f| i32::try_from(f).ok())
+        .unwrap_or(0);
     let height = i32::from(height);
     let top = focus - (height - 1) / 2 + scroll;
 
     (0..height)
         .map(|i| {
-            let idx = top + i;
-            if idx < 0 || idx as usize >= rows.len() {
+            let Some(row) = usize::try_from(top + i).ok().and_then(|idx| rows.get(idx)) else {
                 return Line::from("");
-            }
-            let row = &rows[idx as usize];
+            };
             let Some(active) = active else {
                 // Intro: nothing is playing yet, so nothing is emphasised.
                 let style = if row.translated {
@@ -837,6 +846,8 @@ enum Item {
     },
     /// An album or artist, which `↵` opens.
     Card(Card),
+    /// A completed query from the suggestions, which `↵` searches for.
+    Query(String),
 }
 
 impl Item {
@@ -863,7 +874,7 @@ impl Item {
         match self {
             Self::Track { track, .. } => Some((track.video_id.clone()?, track.thumbnail.clone()?)),
             Self::Card(card) => Some((card.id.clone(), card.thumbnail.clone()?)),
-            Self::Heading(_) => None,
+            Self::Heading(_) | Self::Query(_) => None,
         }
     }
 }
@@ -981,7 +992,25 @@ struct SearchState {
     found: usize,
     loading: bool,
     error: Option<String>,
+    /// What YouTube Music suggests for the query being typed: the input they
+    /// answer, as rows. Nothing is highlighted until `↓` moves into them, so
+    /// `↵` searches what was typed unless one was chosen.
+    suggested: Option<(String, Items)>,
+    /// Answers by trimmed input, so backspacing asks for nothing twice.
+    suggestion_cache: std::collections::HashMap<String, Suggestions>,
+    /// The last input asked about, so a pause asks once.
+    suggestion_asked: String,
+    /// When the query last changed, for the pause before asking.
+    edited: Option<Instant>,
+    /// `Esc` closed the list; the next keystroke opens it again.
+    suggestions_hidden: bool,
 }
+
+/// How long typing pauses before suggestions are asked for, as the GUI waits.
+const SUGGEST_AFTER: Duration = Duration::from_millis(150);
+
+/// Inputs whose suggestions are kept, oldest dropped first.
+const MAX_SUGGESTION_CACHE: usize = 64;
 
 impl SearchState {
     fn new() -> Self {
@@ -993,8 +1022,79 @@ impl SearchState {
             found: 0,
             loading: false,
             error: None,
+            suggested: None,
+            suggestion_cache: std::collections::HashMap::new(),
+            suggestion_asked: String::new(),
+            edited: None,
+            suggestions_hidden: false,
         }
     }
+
+    /// The suggestions to draw: for exactly what is in the field now, while
+    /// it is being typed, and not closed with `Esc`.
+    fn suggestions(&self) -> Option<&Items> {
+        let (input, items) = self.suggested.as_ref()?;
+        (self.typing
+            && !self.suggestions_hidden
+            && *input == self.query.trim()
+            && !items.items.is_empty())
+        .then_some(items)
+    }
+
+    fn suggestions_mut(&mut self) -> Option<&mut Items> {
+        self.suggestions()?;
+        self.suggested.as_mut().map(|(_, items)| items)
+    }
+
+    /// The query field changed: show what is already known for it at once.
+    fn edit(&mut self) {
+        self.edited = Some(Instant::now());
+        self.suggestions_hidden = false;
+        let input = self.query.trim().to_string();
+        self.suggested = self
+            .suggestion_cache
+            .get(&input)
+            .map(|s| (input, suggestion_items(s)));
+    }
+
+    /// Files an answer, and shows it if it is for what the field holds now.
+    fn suggestions_arrived(&mut self, input: String, found: Suggestions) {
+        if self.suggestion_cache.len() >= MAX_SUGGESTION_CACHE {
+            self.suggestion_cache.clear();
+        }
+        if input == self.query.trim() {
+            self.suggested = Some((input.clone(), suggestion_items(&found)));
+        }
+        self.suggestion_cache.insert(input, found);
+    }
+}
+
+/// Suggestions as rows — completions, then artists and albums, then songs,
+/// the order YouTube Music's own dropdown uses — with nothing highlighted.
+fn suggestion_items(s: &Suggestions) -> Items {
+    let mut out = Vec::new();
+    push_section(
+        &mut out,
+        "Searches",
+        s.queries.iter().cloned().map(Item::Query),
+    );
+    push_section(
+        &mut out,
+        "Artists and albums",
+        s.cards.iter().cloned().map(Item::Card),
+    );
+    push_section(
+        &mut out,
+        "Songs",
+        s.songs.iter().map(|r| Item::Track {
+            track: r.to_track(),
+            kind: Some(r.kind),
+            owned: None,
+        }),
+    );
+    let mut items = Items::new(out);
+    items.state.select(None);
+    items
 }
 
 /// Library tracks a search lists, ahead of what YouTube found — enough to say
@@ -1125,7 +1225,7 @@ fn item_details(item: &Item) -> Vec<Line<'static>> {
         }
     };
     let (marker, style, duration) = match item {
-        Item::Heading(_) => return Vec::new(),
+        Item::Heading(_) | Item::Query(_) => return Vec::new(),
         Item::Track { track, kind, owned } => {
             field(
                 track.title.as_deref().unwrap_or("Unknown"),
@@ -1226,6 +1326,7 @@ struct Detail {
 
 /// Draws a result list, with its detail column where there is one, and answers
 /// where the cover should be drawn.
+#[allow(clippy::too_many_arguments)] // a free fn, so it can't reach `App` for these itself
 fn render_item_list(
     frame: &mut Frame,
     body: Rect,
@@ -1234,6 +1335,7 @@ fn render_item_list(
     playing: Option<&str>,
     detail: Option<Detail>,
     show_album: bool,
+    marks: &std::collections::HashMap<String, String>,
 ) -> Option<(String, Rect)> {
     // A detail column only where there is room — below this the list is
     // worth more than the picture.
@@ -1327,10 +1429,15 @@ fn render_item_list(
                 Row::new(vec![
                     Cell::from(Line::styled(marker, marker_style)),
                     Cell::from(Line::from(spans)),
-                    Cell::from(
-                        Line::styled(track_duration(track).unwrap_or_default(), theme::DIM)
-                            .right_aligned(),
-                    ),
+                    Cell::from({
+                        let duration = track_duration(track).unwrap_or_default();
+                        let text = match track.video_id.as_deref().and_then(|id| marks.get(id)) {
+                            Some(mark) if mark == "↓" => format!("↓ {duration}"),
+                            Some(progress) => progress.clone(),
+                            None => duration,
+                        };
+                        Line::styled(text, theme::DIM).right_aligned()
+                    }),
                 ])
             }
             Item::Card(card) => {
@@ -1346,6 +1453,12 @@ fn render_item_list(
                     Cell::from(""),
                 ])
             }
+            // The query's own colour and slash, as the header spells one.
+            Item::Query(query) => Row::new(vec![
+                Cell::from(Line::styled("/ search", theme::WARN)),
+                Cell::from(Line::styled(truncate_line(query, text_w), theme::PRIMARY)),
+                Cell::from(""),
+            ]),
         })
         .collect();
 
@@ -1524,9 +1637,29 @@ pub struct App {
     /// Set while rendering, acted on afterwards — see [`Self::draw_cover`].
     /// Search and lyrics never both own a panel, so one slot is enough.
     cover_target: Option<(String, Rect)>,
+    // downloads
+    /// `downloads.json`: what is on disk, and which playlists are kept synced.
+    downloads: Downloads,
+    downloader: Downloader,
+    download_rx: std::sync::mpsc::Receiver<DownloadMsg>,
+    /// In flight: video id → (title, percent).
+    downloading: std::collections::HashMap<String, (String, f32)>,
+    /// Finished and failed since the last time nothing was downloading.
+    download_batch: (usize, usize),
+    /// Downloads whose synced playlists dropped them, offered to `X`.
+    orphans: Vec<String>,
+    /// The first `X`, which a second within the toast's lifetime confirms.
+    pending_delete: Option<(downloads::DeleteTarget, Instant)>,
+    /// Started with no network: only downloads play, and nothing is fetched.
+    offline: bool,
+    /// The Premium check or install running in the background.
+    premium_rx: Option<std::sync::mpsc::Receiver<downloads::PremiumMsg>>,
+    /// When the check last offered to install — the window `S` confirms in.
+    premium_confirm: Option<Instant>,
 }
 
 impl App {
+    #[allow(clippy::too_many_arguments)] // one per thing `main` built
     pub fn new(
         library: Library,
         saved_queue: Option<QueueState>,
@@ -1535,14 +1668,30 @@ impl App {
         rt: tokio::runtime::Handle,
         config: ytm_core::Config,
         auto_reauth: bool,
+        offline: bool,
     ) -> Self {
         let yt = fetcher.client();
         let n = library.len();
         let selected = (n > 0).then_some(0);
 
         // Restore the volume saved on the previous exit.
+        let settings = persistence::load_settings();
         let mut player = Player::new(rt.clone(), config.audio);
-        player.set_volume(persistence::load_settings().volume);
+        // What each song's loudness is asked through, for normalising.
+        player.set_client(std::sync::Arc::clone(&yt));
+        player.set_volume(settings.volume);
+        let downloads = Downloads::load();
+        player.set_downloads(downloads.files());
+        player.set_play_downloads(settings.play_downloads);
+        player.set_offline(offline);
+        let lyrics_svc = std::sync::Arc::new(LyricsService::new());
+        let (download_tx, download_rx) = std::sync::mpsc::channel();
+        let downloader = Downloader::new(
+            rt.clone(),
+            &config.download,
+            std::sync::Arc::clone(&lyrics_svc),
+            download_tx,
+        );
 
         let (lyrics_tx, lyrics_rx) = std::sync::mpsc::channel();
         let (translate_tx, translate_rx) = std::sync::mpsc::channel();
@@ -1593,7 +1742,7 @@ impl App {
             songs_area: Rect::default(),
             lyrics_mode: false,
             lyrics_handle: rt,
-            lyrics_svc: std::sync::Arc::new(LyricsService::new()),
+            lyrics_svc,
             lyrics_tx,
             lyrics_rx,
             lyrics_cache: std::collections::HashMap::new(),
@@ -1634,6 +1783,16 @@ impl App {
             canvas: kitty::Canvas::default(),
             covers_enabled,
             cover_target: None,
+            downloads,
+            downloader,
+            download_rx,
+            downloading: std::collections::HashMap::new(),
+            download_batch: (0, 0),
+            orphans: Vec::new(),
+            pending_delete: None,
+            offline,
+            premium_rx: None,
+            premium_confirm: None,
         }
     }
 
@@ -1692,6 +1851,9 @@ impl App {
     /// a page it goes back to the query line instead, since the search under
     /// the page is not what is on screen.
     fn toggle_search(&mut self) {
+        if self.search.is_none() && self.offline_refuses("search") {
+            return;
+        }
         if !self.pages.is_empty() {
             self.pages.clear();
             self.active_panel = Panel::Songs;
@@ -1759,9 +1921,13 @@ impl App {
             self.notify(format!("Playing: {}", title.unwrap_or_default()));
             return;
         }
-        let Some((tracks, start)) = items.section_tracks() else {
-            return;
-        };
+        if let Some((tracks, start)) = items.section_tracks() {
+            self.play_section(tracks, start);
+        }
+    }
+
+    /// Plays `tracks[start]` with the rest of the run queued around it.
+    fn play_section(&mut self, tracks: Vec<Track>, start: usize) {
         let title = tracks
             .get(start)
             .and_then(|t| t.title.clone())
@@ -1842,6 +2008,9 @@ impl App {
 
     /// `P` — opens the "add to" popup for the selected song.
     fn open_add_picker(&mut self) {
+        if self.offline_refuses("adding to a playlist") {
+            return;
+        }
         let Some((video_id, title)) = self.selected_song() else {
             self.notify("No song selected");
             return;
@@ -1993,6 +2162,9 @@ impl App {
 
     /// Opens an album or artist page over the right column.
     fn open_page(&mut self, kind: CardKind, id: String, title: String) {
+        if self.offline_refuses("opening a page") {
+            return;
+        }
         if self.pages.last().is_some_and(|p| p.id == id) {
             self.active_panel = Panel::Songs;
             return;
@@ -2111,6 +2283,9 @@ impl App {
             KeyCode::Char('R') => self.start_radio(),
             KeyCode::Char('g') => self.go_to(CardKind::Album),
             KeyCode::Char('G') => self.go_to(CardKind::Artist),
+            KeyCode::Char('w') => self.download_selected(),
+            KeyCode::Char('W') => self.download_list(),
+            KeyCode::Char('X') => self.delete_download(),
             KeyCode::Char('L') => self.like_playing(),
             KeyCode::Char('r') if on_page => self.retry_page(),
             KeyCode::Char('j') | KeyCode::Down => {
@@ -2149,26 +2324,115 @@ impl App {
 
     /// Keys while the search panel has focus. `true` means quit.
     fn handle_search_key(&mut self, code: KeyCode) -> bool {
-        let typing = self.search.as_ref().is_some_and(|s| s.typing);
-        if typing {
-            match code {
-                KeyCode::Esc => self.toggle_search(),
-                KeyCode::Enter => self.submit_search(),
-                KeyCode::Backspace => {
-                    if let Some(s) = self.search.as_mut() {
-                        s.query.pop();
+        let Some(search) = self.search.as_mut().filter(|s| s.typing) else {
+            return self.handle_items_key(code);
+        };
+        match code {
+            // The list closes first and the search second, as the GUI's field does.
+            KeyCode::Esc if search.suggestions().is_some() => search.suggestions_hidden = true,
+            KeyCode::Esc => self.toggle_search(),
+            KeyCode::Enter => self.accept_suggestion(),
+            // Arrows only, since every letter has to be typeable. Up from the
+            // first suggestion goes back to the field.
+            KeyCode::Down => {
+                if let Some(items) = search.suggestions_mut() {
+                    if items.state.selected().is_none() {
+                        let first = items.items.iter().position(|i| !i.is_heading());
+                        items.state.select(first);
+                    } else {
+                        items.step(true);
                     }
                 }
-                KeyCode::Char(c) => {
-                    if let Some(s) = self.search.as_mut() {
-                        s.query.push(c);
-                    }
-                }
-                _ => {}
             }
-            return false;
+            KeyCode::Up => {
+                if let Some(items) = search.suggestions_mut() {
+                    let at = items.state.selected();
+                    items.step(false);
+                    if items.state.selected() == at {
+                        items.state.select(None);
+                    }
+                }
+            }
+            KeyCode::Backspace => {
+                search.query.pop();
+                search.edit();
+            }
+            KeyCode::Char(c) => {
+                search.query.push(c);
+                search.edit();
+            }
+            _ => {}
         }
-        self.handle_items_key(code)
+        false
+    }
+
+    /// `↵` while typing: the highlighted suggestion if there is one — a search
+    /// runs, a page opens, a song plays — otherwise a search for what was typed.
+    fn accept_suggestion(&mut self) {
+        enum Chosen {
+            Query(String),
+            Page(Card),
+            Play(Vec<Track>, usize),
+        }
+        let chosen = self
+            .search
+            .as_ref()
+            .and_then(SearchState::suggestions)
+            .and_then(|items| match items.selected()? {
+                Item::Query(q) => Some(Chosen::Query(q.clone())),
+                Item::Card(card) => Some(Chosen::Page(card.clone())),
+                Item::Track { .. } => {
+                    let (tracks, start) = items.section_tracks()?;
+                    Some(Chosen::Play(tracks, start))
+                }
+                Item::Heading(_) => None,
+            });
+        match chosen {
+            Some(Chosen::Query(q)) => {
+                if let Some(s) = self.search.as_mut() {
+                    s.query = q;
+                }
+                self.submit_search();
+            }
+            Some(Chosen::Page(card)) => {
+                // Back from the page lands in the field, list closed, to carry on typing.
+                if let Some(s) = self.search.as_mut() {
+                    s.suggestions_hidden = true;
+                }
+                self.open_page(card.kind, card.id, card.title);
+            }
+            Some(Chosen::Play(tracks, start)) => {
+                if let Some(s) = self.search.as_mut() {
+                    s.suggestions_hidden = true;
+                }
+                self.play_section(tracks, start);
+            }
+            None => self.submit_search(),
+        }
+    }
+
+    /// Asks for suggestions once typing has paused on an input not yet asked
+    /// about. Every tick, since the pause is what triggers it, not a key.
+    fn ask_suggestions(&mut self) {
+        let Some(search) = self.search.as_mut().filter(|s| s.typing) else {
+            return;
+        };
+        let input = search.query.trim().to_string();
+        let paused = search.edited.is_some_and(|t| t.elapsed() >= SUGGEST_AFTER);
+        if input.is_empty()
+            || !paused
+            || input == search.suggestion_asked
+            || search.suggestion_cache.contains_key(&input)
+        {
+            return;
+        }
+        search.suggestion_asked.clone_from(&input);
+        search::spawn_suggestions(
+            &self.lyrics_handle,
+            std::sync::Arc::clone(&self.yt),
+            input,
+            self.search_tx.clone(),
+        );
     }
 
     /// Drain finished searches and edits.
@@ -2212,6 +2476,15 @@ impl App {
                         }
                     }
                 }
+                SearchMsg::Suggested { input, result } => match result {
+                    Ok(found) => {
+                        if let Some(search) = self.search.as_mut() {
+                            search.suggestions_arrived(input, found);
+                        }
+                    }
+                    // Not worth a toast: the search itself still works.
+                    Err(e) => log::debug!("search: suggestions for {input:?} failed: {e}"),
+                },
                 SearchMsg::Edited {
                     edit,
                     playlist,
@@ -2288,6 +2561,10 @@ impl App {
             };
         }
         if let Some(search) = self.search.as_ref() {
+            // The suggestions list has no cover column, so nothing to fetch for.
+            if search.suggestions().is_some() {
+                return None;
+            }
             return search.items.selected()?.cover();
         }
         if self.lyrics_mode {
@@ -2400,6 +2677,9 @@ impl App {
     /// `r` on a playlist whose fetch failed. The result comes back on the same
     /// channel as the first attempt's, so nothing else needs to change.
     fn retry_playlist(&mut self) {
+        if self.offline_refuses("fetching a playlist") {
+            return;
+        }
         let Some(pl) = self.list_state.selected() else {
             return;
         };
@@ -2491,6 +2771,7 @@ impl App {
 
             self.library.apply_song_batch(idx, songs);
             self.follow_tracks(idx, &before, playing);
+            self.sync_playlist(idx);
             arrived = true;
         }
         // The queue filter matches on track titles, which a batch can turn
@@ -2544,6 +2825,9 @@ impl App {
     /// would reach — and an evicted entry costs a re-fetch the next time that
     /// track comes round, not a wrong answer.
     fn remember_lyrics(&mut self, video_id: String, entry: LyricsEntry) {
+        if let LyricsEntry::Ready(found) = &entry {
+            self.keep_lyrics_if_downloaded(&video_id, found);
+        }
         self.lyrics_order.retain(|id| id != &video_id);
         while self.lyrics_order.len() >= MAX_LYRICS {
             let oldest = self.lyrics_order.remove(0);
@@ -2563,6 +2847,9 @@ impl App {
             self.lyrics_cache.entry(video_id.to_string()),
             Entry::Occupied(_)
         ) {
+            return;
+        }
+        if self.offline_lyrics(video_id) {
             return;
         }
         let Some((pl, song)) = self.player.playing() else {
@@ -3188,18 +3475,23 @@ impl App {
         // `queue_to_save` rather than `build_queue_state`: `D` can empty the
         // queue now, and an empty one has to be written as such or the next
         // launch brings back what was just cleared.
-        if let Some(state) = persistence::queue_to_save(
-            &self.library,
-            self.player.queue(),
-            self.player.queue_position(),
-        ) && let Err(e) = persistence::save_queue(&state)
+        // Never offline: that queue is only the downloaded part of the saved
+        // one, and writing it back would lose every song that wasn't.
+        if !self.offline
+            && let Some(state) = persistence::queue_to_save(
+                &self.library,
+                self.player.queue(),
+                self.player.queue_position(),
+            )
+            && let Err(e) = persistence::save_queue(&state)
         {
             log::warn!("failed to save queue: {e}");
         }
 
-        if let Err(e) = persistence::save_settings(&persistence::Settings {
-            volume: self.player.effective_volume(),
-        }) {
+        // Read back first, so a setting this frontend doesn't touch survives.
+        let mut settings = persistence::load_settings();
+        settings.volume = self.player.effective_volume();
+        if let Err(e) = persistence::save_settings(&settings) {
             log::warn!("failed to save settings: {e}");
         }
 
@@ -3208,6 +3500,7 @@ impl App {
         {
             log::warn!("failed to save lyrics overrides: {e}");
         }
+        self.save_library_snapshot();
 
         result?;
         // The renewal itself belongs to `main.rs`: it is what builds a session
@@ -3234,7 +3527,10 @@ impl App {
             self.drain_translations();
             self.drain_media();
             self.drain_search();
+            self.ask_suggestions();
             self.drain_pages();
+            self.drain_downloads();
+            self.drain_premium();
             self.drain_radio();
             self.drain_covers();
             self.ensure_cover();
@@ -3489,6 +3785,11 @@ impl App {
                             KeyCode::Char('P') => self.open_add_picker(),
                             KeyCode::Char('g') => self.go_to(CardKind::Album),
                             KeyCode::Char('G') => self.go_to(CardKind::Artist),
+                            KeyCode::Char('w') => self.download_selected(),
+                            KeyCode::Char('W') => self.download_list(),
+                            KeyCode::Char('X') => self.delete_download(),
+                            KeyCode::Char('O') => self.toggle_play_downloads(),
+                            KeyCode::Char('S') => self.premium_key(),
                             KeyCode::Char('d')
                                 if self.active_panel == Panel::Songs && self.show_queue =>
                             {
@@ -3709,6 +4010,9 @@ impl App {
     /// `R`: replaces the queue with a station seeded from a song, which then
     /// tops itself up as it plays — see [`Self::refill_radio`].
     fn start_radio(&mut self) {
+        if self.offline_refuses("radio") {
+            return;
+        }
         let seed = self.radio_seed().and_then(|(pl, song)| {
             let t = self.library.track(pl, song)?;
             Some((
@@ -3890,6 +4194,9 @@ impl App {
     /// `L`: likes whatever is playing, or takes the like back — the GUI's
     /// heart button.
     fn like_playing(&mut self) {
+        if self.offline_refuses("liking") {
+            return;
+        }
         let Some((video_id, title)) = self
             .player
             .playing()
@@ -3918,6 +4225,9 @@ impl App {
     /// `d` on a playlist row: removes it from the playlist, on a second press.
     /// In Liked Music that is taking the like back.
     fn remove_from_playlist(&mut self) {
+        if self.offline_refuses("removing from a playlist") {
+            return;
+        }
         let Some(pl) = self.list_state.selected() else {
             return;
         };
@@ -4024,6 +4334,9 @@ impl App {
     /// Opens the variant picker for the playing track, fetching candidates in
     /// the background.
     fn open_lyrics_picker(&mut self) {
+        if self.offline_refuses("choosing lyrics") {
+            return;
+        }
         let Some(video_id) = self.current_video_id() else {
             self.notify("No track playing");
             return;
@@ -4299,6 +4612,7 @@ impl App {
             ("P", "+playlist"),
             ("g", "album"),
             ("G", "artist"),
+            ("w", "download"),
             ("j/k", "scroll"),
             ("PgUp/PgDn", "page"),
             ("Esc", "re-centre"),
@@ -4314,13 +4628,9 @@ impl App {
     /// through what came back — and the keys differ enough that showing both
     /// at once would be a lie about half of them.
     fn search_hints(typing: bool) -> Vec<(&'static str, &'static str)> {
+        // Every printable key types, so only these do anything.
         if typing {
-            return vec![
-                ("↵", "search"),
-                ("Esc", "close"),
-                ("?", "keys"),
-                ("spc", "pause"),
-            ];
+            return vec![("↵", "search"), ("↑/↓", "suggestions"), ("Esc", "close")];
         }
         vec![
             ("↵", "play/open"),
@@ -4334,6 +4644,9 @@ impl App {
             ("A", "play next"),
             ("P", "+playlist"),
             ("R", "radio"),
+            ("w", "download"),
+            ("W", "download all"),
+            ("X", "delete download"),
             ("Esc", "back"),
             ("j/k", "select"),
             ("h/l", "panel"),
@@ -4358,6 +4671,9 @@ impl App {
             ("Tab", "section"),
             ("P", "+playlist"),
             ("R", "radio"),
+            ("w", "download"),
+            ("W", "download all"),
+            ("X", "delete download"),
             ("r", "retry"),
             ("s", "search"),
             ("j/k", "select"),
@@ -4381,6 +4697,11 @@ impl App {
                 ("?", "keys"),
                 ("y", "lyrics"),
                 ("s", "search"),
+                ("w", "download"),
+                ("W", "keep synced"),
+                ("X", "delete downloads"),
+                ("O", "disk/stream"),
+                ("S", "premium audio"),
                 ("R", "radio"),
                 ("P", "+playlist"),
             ],
@@ -4397,6 +4718,9 @@ impl App {
                 ("g", "album"),
                 ("G", "artist"),
                 ("d", "remove"),
+                ("w", "download"),
+                ("W", "keep synced"),
+                ("X", "delete download"),
                 ("y", "lyrics"),
                 ("s", "search"),
                 ("H", "recent"),
@@ -4417,6 +4741,8 @@ impl App {
                 ("P", "+playlist"),
                 ("g", "album"),
                 ("G", "artist"),
+                ("w", "download"),
+                ("X", "delete download"),
                 ("s", "search"),
                 ("H", "recent"),
                 ("L", "like"),
@@ -4437,6 +4763,8 @@ impl App {
                 ("P", "+playlist"),
                 ("g", "album"),
                 ("G", "artist"),
+                ("w", "download"),
+                ("X", "delete download"),
                 ("y", "lyrics"),
                 ("s", "search"),
                 ("L", "like"),
@@ -4528,6 +4856,12 @@ impl App {
         ("G", "Go to the selected song's artist"),
         ("Tab", "Next section (results, artist)"),
         ("", ""),
+        ("w", "Download the song · playlist (left panel)"),
+        ("W", "Keep a playlist synced · download all"),
+        ("X", "Delete a download (twice)"),
+        ("O", "Play downloads from disk / stream"),
+        ("S", "Set up Premium audio (256 kbps)"),
+        ("", ""),
         ("y", "Toggle lyrics"),
         ("c", "Choose lyrics source (in lyrics)"),
         ("i", "Toggle translation (in lyrics)"),
@@ -4542,7 +4876,9 @@ impl App {
         const KEYS: &[(&str, &str)] = App::KEYMAP;
 
         let width = 46u16.min(screen.width.saturating_sub(4));
-        let height = (KEYS.len() as u16 + 4).min(screen.height.saturating_sub(2));
+        let height = cells(KEYS.len())
+            .saturating_add(4)
+            .min(screen.height.saturating_sub(2));
         let area = screen.centered(Constraint::Length(width), Constraint::Length(height));
 
         frame.render_widget(Clear, area);
@@ -4731,7 +5067,8 @@ impl App {
         // as a rendering accident, art or no art, and the column is otherwise
         // empty: in lyrics mode this panel is something to glance at, not a
         // list to run down.
-        let card_h = if can_draw { cover_h + 1 } else { 0 } + lines.len() as u16;
+        let art_h = if can_draw { cover_h + 1 } else { 0 };
+        let card_h = art_h.saturating_add(cells(lines.len()));
         let mut y = body.y + body.height.saturating_sub(card_h) / 2;
 
         if can_draw {
@@ -4779,7 +5116,15 @@ impl App {
         }
         let focused = self.active_panel == Panel::Playlists;
         let count = self.library.len();
-        let status = (count > 0).then(|| Line::styled(count.to_string(), theme::DIM));
+        let status = if self.offline {
+            // Said where it's always in view, since half the keys do nothing offline.
+            Some(Line::from(vec![
+                Span::styled("offline", theme::WARN),
+                Span::styled(format!("{SEP}{count}"), theme::DIM),
+            ]))
+        } else {
+            (count > 0).then(|| Line::styled(count.to_string(), theme::DIM))
+        };
         let body = section(frame, area, "Playlists", status, focused);
 
         if self.library.is_empty() {
@@ -4810,15 +5155,23 @@ impl App {
             .enumerate()
             .map(|(i, entry)| {
                 let playing = self.player.playing().is_some_and(|(pl, _)| pl == i);
+                let synced = self.downloads.is_synced(&entry.playlist.playlist_id);
+                let mut name = vec![Span::styled(
+                    truncate_line(
+                        &entry.playlist.title,
+                        name_w.saturating_sub(if synced { 2 } else { 0 }),
+                    ),
+                    if playing {
+                        theme::PLAYING
+                    } else {
+                        theme::PRIMARY
+                    },
+                )];
+                if synced {
+                    name.insert(0, Span::styled("↓ ", theme::ACCENT));
+                }
                 Row::new([
-                    Cell::from(Span::styled(
-                        truncate_line(&entry.playlist.title, name_w),
-                        if playing {
-                            theme::PLAYING
-                        } else {
-                            theme::PRIMARY
-                        },
-                    )),
+                    Cell::from(Line::from(name)),
                     // A playlist that failed to load would otherwise sit here
                     // reading "0", which is a lie about the playlist rather
                     // than a fact about the network.
@@ -4889,6 +5242,25 @@ impl App {
             return;
         }
 
+        // While typing, the suggestions stand over whatever the last search found.
+        if let Some(suggested) = search.suggestions() {
+            let playing = self.current_video_id();
+            let marks = self.item_marks(suggested);
+            if let Some(items) = self.search.as_mut().and_then(SearchState::suggestions_mut) {
+                self.cover_target = render_item_list(
+                    frame,
+                    body,
+                    items,
+                    true,
+                    playing.as_deref(),
+                    None,
+                    true,
+                    &marks,
+                );
+            }
+            return;
+        }
+
         if search.loading {
             self.cover_target = None;
             frame.render_stateful_widget(
@@ -4940,6 +5312,7 @@ impl App {
 
         let detail = self.item_detail(search.items.selected());
         let playing = self.current_video_id();
+        let marks = self.item_marks(&search.items);
         let Some(search) = self.search.as_mut() else {
             return;
         };
@@ -4951,6 +5324,7 @@ impl App {
             playing.as_deref(),
             detail,
             true,
+            &marks,
         );
     }
 
@@ -5058,6 +5432,7 @@ impl App {
         // Every row of an album would only repeat its name.
         let show_album = !matches!(loaded, Some(Page::Album(_)));
         let playing = self.current_video_id();
+        let marks = self.item_marks(&view.items);
         let Some(view) = self.pages.last_mut() else {
             return;
         };
@@ -5069,6 +5444,7 @@ impl App {
             playing.as_deref(),
             detail,
             show_album,
+            &marks,
         );
     }
 
@@ -5095,7 +5471,7 @@ impl App {
         let height = if naming.is_some() {
             5
         } else {
-            (targets.len().saturating_add(1) as u16)
+            cells(targets.len().saturating_add(1))
                 .saturating_add(4)
                 .clamp(6, area.height.saturating_sub(2))
         };
@@ -5248,15 +5624,15 @@ impl App {
             budget,
         ));
 
+        let duration = track.and_then(track_duration).unwrap_or_default();
+        let duration = match self.download_mark(track.and_then(|t| t.video_id.as_deref())) {
+            Some(mark) if mark == "↓" => format!("↓ {duration}"),
+            Some(progress) => progress,
+            None => duration,
+        };
         Row::new([
             Cell::from(Line::from(spans)),
-            Cell::from(
-                Line::styled(
-                    track.and_then(track_duration).unwrap_or_default(),
-                    theme::DIM,
-                )
-                .alignment(Alignment::Right),
-            ),
+            Cell::from(Line::styled(duration, theme::DIM).alignment(Alignment::Right)),
         ])
     }
 
@@ -5517,7 +5893,9 @@ impl App {
 
         // No timing to follow, so this scrolls from the top under manual control.
         let height = inner.height as usize;
-        let top = (self.lyrics_scroll.max(0) as usize).min(total.saturating_sub(height));
+        let top = usize::try_from(self.lyrics_scroll)
+            .unwrap_or(0)
+            .min(total.saturating_sub(height));
 
         let out: Vec<Line> = rows
             .iter()
@@ -5741,7 +6119,7 @@ impl App {
             .iter()
             .map(|&i| {
                 self.track_row(
-                    Some(&all_songs[i]),
+                    all_songs.get(i),
                     i + 1,
                     num_w,
                     current_pl.map(|pl| (pl, i)) == playing,
@@ -5856,9 +6234,10 @@ impl App {
         let rows: Vec<Row> = filtered
             .iter()
             .map(|&q_pos| {
-                let (pl, song_idx) = queue[q_pos];
                 self.track_row(
-                    self.library.track(pl, song_idx),
+                    queue
+                        .get(q_pos)
+                        .and_then(|&(pl, song_idx)| self.library.track(pl, song_idx)),
                     q_pos + 1,
                     num_w,
                     Some(q_pos) == queue_pos,
@@ -5888,7 +6267,21 @@ impl App {
         let status = {
             let volume = self.player.volume();
             let muted = self.player.is_muted();
-            let mut spans = Vec::with_capacity(5);
+            let mut spans = Vec::with_capacity(9);
+            if !self.downloading.is_empty() {
+                spans.push(Span::styled(
+                    format!("↓ {} left", self.downloading.len()),
+                    theme::ACCENT,
+                ));
+                spans.push(Span::styled(SEP, theme::DIM));
+            }
+            if self.playing_from_disk() {
+                spans.push(Span::styled("disk", theme::DIM));
+                spans.push(Span::styled(SEP, theme::DIM));
+            } else if let Some(quality) = ast.quality.as_deref() {
+                spans.push(Span::styled(quality.to_string(), theme::DIM));
+                spans.push(Span::styled(SEP, theme::DIM));
+            }
             // Where in the queue, so how much is left is readable without `o`.
             if let Some(pos) = self.player.queue_position() {
                 spans.push(Span::styled(
@@ -5914,7 +6307,7 @@ impl App {
         // the old `" ".repeat(pad)` collapsed to no gap on narrow terminals.
         let [left, right] = now_playing.layout(&Layout::horizontal([
             Constraint::Fill(1),
-            Constraint::Length(status_w as u16),
+            Constraint::Length(cells(status_w)),
         ]));
 
         let left_line = if let Some(err) = &ast.error {
@@ -5964,7 +6357,7 @@ impl App {
         frame.render_widget(Paragraph::new(Line::from(status)), right);
 
         // ── row 2: elapsed ──────────── bar ──────────── total ──────────────
-        let time_w = elapsed_str.len().max(total_str.len()).max(4) as u16;
+        let time_w = cells(elapsed_str.len().max(total_str.len()).max(4));
         let [elapsed_area, bar_area, total_area] = progress.layout(&Layout::horizontal([
             Constraint::Length(time_w),
             Constraint::Fill(1),
@@ -6183,6 +6576,77 @@ mod tests {
 
     /// Following a queue across a playlist that was fetched again — what makes
     /// `a` safe to act on the library rather than only the copy of it here.
+    mod suggestions {
+        use super::super::*;
+
+        fn found(queries: &[&str]) -> Suggestions {
+            Suggestions {
+                queries: queries.iter().map(|q| (*q).to_string()).collect(),
+                ..Suggestions::default()
+            }
+        }
+
+        fn typed(text: &str) -> SearchState {
+            let mut s = SearchState::new();
+            s.query = text.to_string();
+            s.edit();
+            s
+        }
+
+        fn shown(s: &SearchState) -> Vec<String> {
+            s.suggestions().map_or_default(|items| {
+                items
+                    .items
+                    .iter()
+                    .filter_map(|i| match i {
+                        Item::Query(q) => Some(q.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+        }
+
+        #[test]
+        fn an_answer_for_what_is_typed_shows_with_nothing_highlighted() {
+            let mut s = typed("weekn");
+            s.suggestions_arrived("weekn".to_string(), found(&["the weeknd"]));
+            assert_eq!(shown(&s), ["the weeknd"]);
+            assert_eq!(s.suggestions().and_then(|i| i.state.selected()), None);
+        }
+
+        #[test]
+        fn a_late_answer_for_an_older_input_is_kept_but_not_shown() {
+            let mut s = typed("weeknd");
+            s.suggestions_arrived("weekn".to_string(), found(&["the weeknd"]));
+            assert_eq!(shown(&s), Vec::<String>::new());
+            // Backspacing onto it shows it at once, with nothing asked.
+            s.query.pop();
+            s.edit();
+            assert_eq!(shown(&s), ["the weeknd"]);
+        }
+
+        #[test]
+        fn esc_closes_the_list_until_the_next_keystroke() {
+            let mut s = typed("weekn");
+            s.suggestions_arrived("weekn".to_string(), found(&["the weeknd"]));
+            s.suggestions_hidden = true;
+            assert_eq!(shown(&s), Vec::<String>::new());
+            s.query.push('d');
+            s.edit();
+            s.query.pop();
+            s.edit();
+            assert_eq!(shown(&s), ["the weeknd"]);
+        }
+
+        #[test]
+        fn nothing_shows_once_the_search_has_run() {
+            let mut s = typed("weekn");
+            s.suggestions_arrived("weekn".to_string(), found(&["the weeknd"]));
+            s.typing = false;
+            assert_eq!(shown(&s), Vec::<String>::new());
+        }
+    }
+
     mod items {
         use super::super::*;
 
@@ -6322,7 +6786,7 @@ mod tests {
             items
                 .iter()
                 .map(|i| match i {
-                    Item::Heading(t) => t.clone(),
+                    Item::Heading(t) | Item::Query(t) => t.clone(),
                     Item::Card(c) => c.title.clone(),
                     Item::Track { owned: Some(_), .. } => "mine".to_string(),
                     Item::Track { .. } => "track".to_string(),
@@ -6591,7 +7055,7 @@ mod tests {
             album_name: album.into(),
             duration: Some(245.0),
             timing_mismatch: false,
-            relevance: id as usize,
+            relevance: usize::try_from(id).unwrap_or(usize::MAX),
             kind: ytm_core::LyricsKind::Plain(vec!["x".into()]),
         }
     }
@@ -6599,7 +7063,7 @@ mod tests {
     /// Renders the picker's rows the way `render_lyrics_picker` does.
     fn draw_picker(w: u16, items: &[TrackLyrics], current: Option<u64>, over: bool) -> Vec<String> {
         let rows = picker_rows(items, current, over, Some(245.0), 30);
-        draw(w, (rows.len() + 2) as u16, |frame| {
+        draw(w, cells(rows.len() + 2), |frame| {
             frame.render_widget(
                 Table::new(
                     rows,
@@ -6806,7 +7270,7 @@ mod tests {
                 let sw: usize = status.iter().map(|x| width_of(&x.content)).sum();
                 let [l, r] = np.layout(&Layout::horizontal([
                     Constraint::Fill(1),
-                    Constraint::Length(sw as u16),
+                    Constraint::Length(cells(sw)),
                 ]));
                 frame.render_widget(
                     Paragraph::new(Line::from(vec![

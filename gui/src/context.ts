@@ -23,6 +23,25 @@ export interface AppActions {
   prefetch: (target: Target) => void;
 }
 
+/** What is downloaded and on the way, ready to look up per row. */
+export interface Downloads {
+  downloaded: Set<string>;
+  progress: Map<string, number>;
+  synced: Set<string>;
+  orphans: number;
+  playDownloads: boolean;
+  offline: boolean;
+}
+
+export const NO_DOWNLOADS: Downloads = {
+  downloaded: new Set(),
+  progress: new Map(),
+  synced: new Set(),
+  orphans: 0,
+  playDownloads: true,
+  offline: false,
+};
+
 /** What the app is showing. Changes on real events only, never on the playback tick. */
 export interface AppState {
   playlists: PlaylistView[];
@@ -30,6 +49,7 @@ export interface AppState {
   currentTrackId: string | null;
   paused: boolean;
   route: Route;
+  downloads: Downloads;
 }
 
 export const ActionsContext = createContext<AppActions | null>(null);

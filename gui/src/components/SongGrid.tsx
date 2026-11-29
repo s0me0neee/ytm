@@ -33,7 +33,7 @@ export const SongGrid = memo(function SongGrid({
   if (tracks.length === 0) return null;
 
   return (
-    <Shelf title={title} className="mb-8" rowClassName={`grid grid-flow-col grid-rows-4 gap-x-4 px-3 ${COLUMNS}`}>
+    <Shelf title={title} className="mb-8" rowClassName={`stagger grid grid-flow-col grid-rows-4 gap-x-4 px-3 ${COLUMNS}`}>
       {tracks.map((t, i) => {
         const isPlaying = Boolean(t.video_id) && t.video_id === currentTrackId;
         return (

@@ -1,6 +1,6 @@
 [package]
 name = "ytm-gui"
-version = "1.2.0"
+version = "1.3.0"
 description = "ytm — Tauri desktop player for YouTube Music"
 edition = "2024"
 
@@ -29,6 +29,27 @@ simplelog = "0.12.2"
 # "Open in YouTube Music" and "Copy Link", driven from our own commands only.
 tauri-plugin-opener = "2.7.1"
 tauri-plugin-clipboard-manager = "2.4.2"
+
+# `gui/src/bindings`, written by the `export_bindings` test: never in the shipped binary.
+[dev-dependencies]
+ts-rs = "12.0.1"
+ytm-core = { path = "../../ytm-core", features = ["ts"] }
+
+[features]
+# Serve the embedded frontend rather than `devUrl`. The tauri CLI turns this on
+# for `tauri build`; without it tauri's build script compiles a *dev* build,
+# whose window loads localhost:1420 and stays blank.
+custom-protocol = ["tauri/custom-protocol"]
+
+# dist builds with plain cargo, so it has to ask for the feature itself.
+[package.metadata.dist]
+features = ["custom-protocol"]
+
+# Placing the window buttons ourselves (`traffic_lights.rs`): tauri's own
+# `trafficLightPosition` is undone by AppKit's layout passes (wry #1747).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = "0.3.2"
+objc2-foundation = "0.3.2"
 
 [lints]
 workspace = true

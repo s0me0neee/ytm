@@ -14,10 +14,13 @@ use crate::error::{Error, Result};
 // ── types ────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Track {
     pub video_id: Option<String>,
     pub title: Option<String>,
+    #[cfg_attr(feature = "ts", ts(as = "Vec<crate::library::ts::Artist>"))]
     pub artists: Vec<Artist>,
+    #[cfg_attr(feature = "ts", ts(as = "Option<crate::library::ts::Album>"))]
     pub album: Option<Album>,
     pub duration: Option<String>,
     pub duration_seconds: Option<u32>,
@@ -30,6 +33,22 @@ pub struct Track {
     /// This row's own id within its playlist, which removing it needs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub set_video_id: Option<String>,
+}
+
+/// `ytmusicapi`'s two references, mirrored field for field: TS can't be derived on another crate's type.
+#[cfg(feature = "ts")]
+pub mod ts {
+    #[derive(ts_rs::TS)]
+    pub struct Artist {
+        pub name: String,
+        pub id: Option<String>,
+    }
+
+    #[derive(ts_rs::TS)]
+    pub struct Album {
+        pub name: String,
+        pub id: Option<String>,
+    }
 }
 
 impl Track {
@@ -360,6 +379,7 @@ impl Library {
     /// search doesn't accumulate copies.
     pub fn place_search_result(&mut self, track: Track) -> (usize, usize) {
         let pl_idx = self.search_playlist_index();
+        #[allow(clippy::indexing_slicing)] // just found or pushed
         let entry = &mut self.entries[pl_idx];
         if let Some(video_id) = track.video_id.as_deref()
             && let Some(song_idx) = entry
@@ -382,6 +402,7 @@ impl Library {
     /// already hold [`crate::player::MAX_SEARCH_TRACKS`].
     pub fn place_off_library(&mut self, tracks: Vec<Track>) -> Vec<(usize, usize)> {
         let pl_idx = self.search_playlist_index();
+        #[allow(clippy::indexing_slicing)] // just found or pushed
         let entry = &mut self.entries[pl_idx];
         let mut filed: std::collections::HashMap<String, usize> = entry
             .songs
@@ -509,7 +530,10 @@ impl Library {
             }
         }
         hits.sort_by_key(|h| h.0);
-        hits.into_iter().take(limit).map(|(_, pl, song)| (pl, song)).collect()
+        hits.into_iter()
+            .take(limit)
+            .map(|(_, pl, song)| (pl, song))
+            .collect()
     }
 }
 
@@ -522,7 +546,10 @@ mod tests {
         let track = |id: &str, title: &str, artist: &str| Track {
             video_id: Some(id.to_string()),
             title: Some(title.to_string()),
-            artists: vec![Artist { name: artist.to_string(), id: None }],
+            artists: vec![Artist {
+                name: artist.to_string(),
+                id: None,
+            }],
             album: None,
             duration: None,
             duration_seconds: None,
@@ -530,11 +557,25 @@ mod tests {
             set_video_id: None,
         };
         let mut lib = Library::new(vec![
-            Playlist { playlist_id: "LM".into(), title: "Liked".into(), count: None },
-            Playlist { playlist_id: "PL".into(), title: "Mine".into(), count: None },
+            Playlist {
+                playlist_id: "LM".into(),
+                title: "Liked".into(),
+                count: None,
+            },
+            Playlist {
+                playlist_id: "PL".into(),
+                title: "Mine".into(),
+                count: None,
+            },
         ]);
-        lib.entries[0].songs = vec![track("a", "Starboy", "The Weeknd"), track("b", "Blinding Lights", "The Weeknd")];
-        lib.entries[1].songs = vec![track("c", "Weekend", "Someone"), track("a", "Starboy", "The Weeknd")];
+        lib.entries[0].songs = vec![
+            track("a", "Starboy", "The Weeknd"),
+            track("b", "Blinding Lights", "The Weeknd"),
+        ];
+        lib.entries[1].songs = vec![
+            track("c", "Weekend", "Someone"),
+            track("a", "Starboy", "The Weeknd"),
+        ];
 
         assert_eq!(lib.search("weeknd starboy", 10), vec![(0, 0)]);
         // "Weekend" is in a title; the two by The Weeknd only match on the artist, so they follow it.

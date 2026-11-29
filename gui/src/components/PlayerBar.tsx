@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Heart, ListMusic } from "lucide-react";
+import { ListMusic } from "lucide-react";
 import { send } from "../api";
 import { useActions, useAppState } from "../context";
 import { artistNames, formatTime } from "../format";
@@ -8,7 +8,7 @@ import { useMenu } from "./Menu";
 import { Slider } from "./Slider";
 import { Thumbnail } from "./Thumbnail";
 import { Tip } from "./Tip";
-import { Transport, Volume } from "./Transport";
+import { LikeIcon, Transport, Volume } from "./Transport";
 
 interface PlayerBarProps {
   playback: PlaybackStateView;
@@ -52,15 +52,17 @@ export function PlayerBar({ playback, currentTrack, onOpenNowPlaying, queueOpen,
             aria-label="Open Now Playing (y)"
             className="player-bar-info flex min-w-0 items-center gap-3 text-left"
           >
-            <Thumbnail srcs={[currentTrack?.thumbnail]} className="h-10 w-10 flex-shrink-0 rounded-md object-cover" />
-            <span className="min-w-0">
-              <p className="truncate text-body font-semibold text-ink">{currentTrack?.title ?? "Nothing playing"}</p>
-              {currentTrack && (
-                <p className="truncate text-meta text-ink-dim">
-                  {artistNames(currentTrack)}
-                  {album && ` — ${album}`}
-                </p>
-              )}
+            <span key={currentTrack?.video_id ?? "none"} className="track-swap flex min-w-0 items-center gap-3">
+              <Thumbnail srcs={[currentTrack?.thumbnail]} className="h-10 w-10 flex-shrink-0 rounded-md object-cover" />
+              <span className="min-w-0">
+                <p className="truncate text-body font-semibold text-ink">{currentTrack?.title ?? "Nothing playing"}</p>
+                {currentTrack && (
+                  <p className="truncate text-meta text-ink-dim">
+                    {artistNames(currentTrack)}
+                    {album && ` — ${album}`}
+                  </p>
+                )}
+              </span>
             </span>
           </button>
           {/* Remaining rather than total: it answers "can I start something else yet". */}
@@ -86,7 +88,7 @@ export function PlayerBar({ playback, currentTrack, onOpenNowPlaying, queueOpen,
               aria-pressed={isLiked}
               className={`disabled:opacity-30 ${isLiked ? "text-accent" : "text-ink-dim hover:text-ink"}`}
             >
-              <Heart size={16} fill={isLiked ? "currentColor" : "none"} />
+              <LikeIcon liked={isLiked} size={16} />
             </button>
           </Tip>
           <Tip label="Up Next (o)">

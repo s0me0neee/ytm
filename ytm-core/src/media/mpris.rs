@@ -143,8 +143,7 @@ impl Iface {
     /// callers expect — none of them waits for the effect, they watch
     /// `PropertiesChanged` for it.
     fn send(&self, cmd: MediaCmd) -> fdo::Result<()> {
-        super::queue(&self.tx, cmd)
-            .map_err(|_| fdo::Error::Failed("player has shut down".into()))
+        super::queue(&self.tx, cmd).map_err(|_| fdo::Error::Failed("player has shut down".into()))
     }
 }
 

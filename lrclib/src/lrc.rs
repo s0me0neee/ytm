@@ -316,9 +316,9 @@ mod tests {
     }
 
     /* The parser's promise is that it never panics, and for a while it did
-       not keep it: `parse_lrc` accepted values that made its *consumers*
-       panic rather than panicking itself. Every case below was reachable
-       from a record on lrclib.net, whose lyrics are user-submitted. */
+    not keep it: `parse_lrc` accepted values that made its *consumers*
+    panic rather than panicking itself. Every case below was reachable
+    from a record on lrclib.net, whose lyrics are user-submitted. */
 
     #[test]
     fn a_nan_offset_is_ignored_rather_than_poisoning_every_timestamp() {
@@ -326,7 +326,10 @@ mod tests {
         let l = parse_lrc("[offset:nan]\n[00:01.00]one\n[00:05.00]two");
         assert_eq!(l.len(), 2);
         assert!(l.iter().all(|x| x.at.is_finite()), "{l:?}");
-        assert!((l[0].at - 1.0).abs() < 1e-9, "the offset was dropped, not applied");
+        assert!(
+            (l[0].at - 1.0).abs() < 1e-9,
+            "the offset was dropped, not applied"
+        );
     }
 
     #[test]
@@ -350,7 +353,10 @@ mod tests {
         // A NaN timestamp defeats both guards in `active_index`: `t < NaN` is
         // false so it is not an early return, and `NaN <= t` is false so the
         // partition point is 0. `0 - 1` used to panic here.
-        let lines = [LyricLine { at: f64::NAN, text: "x".into() }];
+        let lines = [LyricLine {
+            at: f64::NAN,
+            text: "x".into(),
+        }];
         assert_eq!(active_index(&lines, 3.0), None);
     }
 
@@ -358,9 +364,15 @@ mod tests {
     fn next_boundary_never_returns_a_gap_that_cannot_be_a_duration() {
         // `tui`'s `poll_timeout` turns this into a sleep, and both of these
         // panicked `Duration::from_secs_f64` -- in release as well as debug.
-        let nan = [LyricLine { at: f64::NAN, text: "x".into() }];
+        let nan = [LyricLine {
+            at: f64::NAN,
+            text: "x".into(),
+        }];
         assert_eq!(next_boundary(&nan, 3.0), None);
-        let huge = [LyricLine { at: 6e45, text: "x".into() }];
+        let huge = [LyricLine {
+            at: 6e45,
+            text: "x".into(),
+        }];
         assert_eq!(next_boundary(&huge, 3.0), None);
     }
 

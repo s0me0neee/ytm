@@ -1,4 +1,4 @@
-import { Pause, Play, Repeat, Repeat1, Shuffle, SkipBack, SkipForward, Volume1, Volume2, VolumeX } from "lucide-react";
+import { Heart, Pause, Play, Repeat, Repeat1, Shuffle, SkipBack, SkipForward, Volume1, Volume2, VolumeX } from "lucide-react";
 import { send } from "../api";
 import type { PlaybackStateView } from "../types";
 import { Slider } from "./Slider";
@@ -9,6 +9,15 @@ function modeIcon(mode: string, size: number) {
   if (m.includes("shuffle")) return <Shuffle size={size} />;
   if (m.includes("single") || m.includes("one")) return <Repeat1 size={size} />;
   return <Repeat size={size} />;
+}
+
+/** The like button's heart: pops when liked, turns in when unliked. */
+export function LikeIcon({ liked, size }: { liked: boolean; size: number }) {
+  return (
+    <span key={liked ? "liked" : "not"} className={liked ? "heart-pop" : "icon-swap"}>
+      <Heart size={size} fill={liked ? "currentColor" : "none"} />
+    </span>
+  );
 }
 
 /** Mode, previous, play/pause, next — the bar's compact set or Now Playing's large one. */
@@ -22,7 +31,9 @@ export function Transport({ playback, large = false }: { playback: PlaybackState
           onClick={() => send("cycle_mode")}
           className={cycling ? "text-ink-dim hover:text-ink" : "text-accent"}
         >
-          {modeIcon(playback.mode, large ? 18 : 16)}
+          <span key={playback.mode} className="icon-swap">
+            {modeIcon(playback.mode, large ? 18 : 16)}
+          </span>
         </button>
       </Tip>
       <Tip label="Previous (p)">
@@ -37,11 +48,13 @@ export function Transport({ playback, large = false }: { playback: PlaybackState
             large ? "h-14 w-14" : "h-8 w-8"
           }`}
         >
-          {playback.paused ? (
-            <Play size={large ? 24 : 15} fill="currentColor" />
-          ) : (
-            <Pause size={large ? 24 : 15} fill="currentColor" />
-          )}
+          <span key={playback.paused ? "play" : "pause"} className="icon-swap">
+            {playback.paused ? (
+              <Play size={large ? 24 : 15} fill="currentColor" />
+            ) : (
+              <Pause size={large ? 24 : 15} fill="currentColor" />
+            )}
+          </span>
         </button>
       </Tip>
       <Tip label="Next (n)">
@@ -55,12 +68,15 @@ export function Transport({ playback, large = false }: { playback: PlaybackState
 
 /** Mute and the volume slider. */
 export function Volume({ playback, width = "w-20" }: { playback: PlaybackStateView; width?: string }) {
-  const Icon = playback.muted || playback.volume === 0 ? VolumeX : playback.volume < 50 ? Volume1 : Volume2;
+  const level = playback.muted || playback.volume === 0 ? "mute" : playback.volume < 50 ? "low" : "high";
+  const Icon = { mute: VolumeX, low: Volume1, high: Volume2 }[level];
   return (
     <div className="flex items-center gap-2">
       <Tip label={playback.muted ? "Unmute (m)" : "Mute (m)"}>
         <button onClick={() => send("toggle_mute")} className="text-ink-dim hover:text-ink">
-          <Icon size={16} />
+          <span key={level} className="icon-swap">
+            <Icon size={16} />
+          </span>
         </button>
       </Tip>
       <Slider

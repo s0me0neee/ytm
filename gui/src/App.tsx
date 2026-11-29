@@ -1,10 +1,11 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { AnimatePresence } from "motion/react";
+import { AnimatePresence, MotionConfig, motion } from "motion/react";
 import * as Tooltip from "@radix-ui/react-tooltip";
 import { Toaster, toast } from "sonner";
 import {
+  ArrowDownToLine,
   ChevronLeft,
   ChevronRight,
   Disc3,
@@ -19,8 +20,11 @@ import {
   Play,
   Plus,
   Radio,
+  RefreshCw,
+  RefreshCwOff,
   RotateCw,
   Shuffle,
+  Trash2,
 } from "lucide-react";
 import { call, send } from "./api";
 import { AddToPlaylistDialog, type AddRequest } from "./components/AddToPlaylistDialog";
@@ -32,11 +36,23 @@ import { QueuePanel } from "./components/QueuePanel";
 import { SearchBox } from "./components/SearchBox";
 import { SignIn } from "./components/SignIn";
 import { Tip } from "./components/Tip";
-import { ActionsContext, StateContext, type AppActions, type AppState, type Menus, type TrackMenuExtras } from "./context";
+import {
+  ActionsContext,
+  NO_DOWNLOADS,
+  StateContext,
+  type AppActions,
+  type AppState,
+  type Downloads,
+  type Menus,
+  type TrackMenuExtras,
+} from "./context";
 import { errorText } from "./format";
+import { EASE_OUT, PANEL_TRANSITION } from "./easing";
+import { IS_MAC } from "./platform";
 import { rememberSearch } from "./recent";
 import type {
   ConfigView,
+  DownloadsView,
   HistoryView,
   LyricsChoice,
   LyricsView,
@@ -47,12 +63,14 @@ import type {
   Target,
   Track,
   TranslateMode,
+  TranslationView,
 } from "./types";
 import { LIKED_PLAYLIST_ID, SEARCH_PLAYLIST_ID } from "./types";
 import { AlbumView, loadAlbum } from "./views/AlbumView";
 import { ArtistView } from "./views/ArtistView";
 import { HomeView } from "./views/HomeView";
 import { NowPlayingView } from "./views/NowPlayingView";
+import { SettingsPage } from "./views/SettingsPage";
 import { FILTER_INPUT_ID, PlaylistPage } from "./views/PlaylistPage";
 import { SearchPage } from "./views/SearchPage";
 import "./App.css";
@@ -63,8 +81,18 @@ const SEARCH_INPUT_ID = "search";
 const MAX_BACK = 50;
 const TOAST_OFFSET = "calc(var(--player-bar-h) + 0.25rem)";
 const TOAST_OPTIONS = { unstyled: true, classNames: { toast: "toast", error: "toast-error" } };
-// macOS overlays the traffic lights on the header; they end at x 72 and are centred on y 27.
-const IS_MAC = navigator.userAgent.includes("Mac OS X");
+
+/** The backend's view as sets, so a row's lookup is one `has`. */
+function downloadsOf(v: DownloadsView): Downloads {
+  return {
+    downloaded: new Set(v.downloaded),
+    progress: new Map(Object.entries(v.progress)),
+    synced: new Set(v.synced),
+    orphans: v.orphans,
+    playDownloads: v.playDownloads,
+    offline: v.offline,
+  };
+}
 
 function sameRoute(a: Route, b: Route): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
@@ -76,6 +104,34 @@ function overlayOpen(): boolean {
 
 /** The middle column, memoised so the 250ms playback tick never reaches it. */
 const Content = memo(function Content({
+  route,
+  dir,
+  history,
+  onPlayHistory,
+  onRetry,
+}: {
+  route: Route;
+  /** 1 going forward, -1 going back: which side the page comes in from. */
+  dir: 1 | -1;
+  history: HistoryView | null;
+  onPlayHistory: (i: number) => void;
+  onRetry: (i: number) => void;
+}) {
+  // Enter only: an exit would hold the old page on screen while the column scrolls to the top under it.
+  return (
+    <motion.div
+      key={JSON.stringify(route)}
+      initial={{ opacity: 0, x: dir * 24 }}
+      animate={{ opacity: 1, x: 0 }}
+      transition={{ duration: 0.34, ease: EASE_OUT }}
+      className="route-view"
+    >
+      <Page route={route} history={history} onPlayHistory={onPlayHistory} onRetry={onRetry} />
+    </motion.div>
+  );
+});
+
+function Page({
   route,
   history,
   onPlayHistory,
@@ -97,8 +153,10 @@ const Content = memo(function Content({
       return <AlbumView id={route.id} />;
     case "artist":
       return <ArtistView id={route.id} />;
+    case "settings":
+      return <SettingsPage />;
   }
-});
+}
 
 function App() {
   const [signedIn, setSignedIn] = useState<boolean | null>(null);
@@ -106,7 +164,11 @@ function App() {
   const [libraryLoaded, setLibraryLoaded] = useState(false);
   const [bootstrapError, setBootstrapError] = useState<string | null>(null);
   const [playlists, setPlaylists] = useState<PlaylistView[]>([]);
-  const [nav, setNav] = useState<{ stack: Route[]; at: number }>({ stack: [{ kind: "home" }], at: 0 });
+  const [nav, setNav] = useState<{ stack: Route[]; at: number; dir: 1 | -1 }>({
+    stack: [{ kind: "home" }],
+    at: 0,
+    dir: 1,
+  });
   const [playback, setPlayback] = useState<PlaybackStateView | null>(null);
   const [currentTrack, setCurrentTrack] = useState<Track | null>(null);
   const [view, setView] = useState<"library" | "now-playing">("library");
@@ -126,6 +188,7 @@ function App() {
   const [upNext, setUpNext] = useState<Track | null>(null);
   const [showKeymap, setShowKeymap] = useState(false);
   const [liked, setLiked] = useState<Set<string>>(() => new Set());
+  const [downloads, setDownloads] = useState<Downloads>(NO_DOWNLOADS);
   const [addRequest, setAddRequest] = useState<AddRequest | null>(null);
   // Here rather than in Now Playing, so hiding lyrics outlasts closing the view.
   const [showLyrics, setShowLyrics] = useState(true);
@@ -139,19 +202,22 @@ function App() {
   }, [routeQuery]);
 
   // Read by stable callbacks, so the menus and keys see current state without re-binding per tick.
-  const latest = useRef({ playback, currentTrack, playlists, liked, route });
-  latest.current = { playback, currentTrack, playlists, liked, route };
+  const latest = useRef({ playback, currentTrack, playlists, liked, route, downloads });
+  latest.current = { playback, currentTrack, playlists, liked, route, downloads };
 
   const navigate = useCallback((next: Route) => {
     setView("library");
     setNav((n) => {
       if (sameRoute(n.stack[n.at], next)) return n;
       const stack = [...n.stack.slice(Math.max(0, n.at + 1 - MAX_BACK), n.at + 1), next];
-      return { stack, at: stack.length - 1 };
+      return { stack, at: stack.length - 1, dir: 1 };
     });
   }, []);
-  const back = useCallback(() => setNav((n) => (n.at > 0 ? { ...n, at: n.at - 1 } : n)), []);
-  const forward = useCallback(() => setNav((n) => (n.at < n.stack.length - 1 ? { ...n, at: n.at + 1 } : n)), []);
+  const back = useCallback(() => setNav((n) => (n.at > 0 ? { ...n, at: n.at - 1, dir: -1 } : n)), []);
+  const forward = useCallback(
+    () => setNav((n) => (n.at < n.stack.length - 1 ? { ...n, at: n.at + 1, dir: 1 } : n)),
+    [],
+  );
 
   const mainRef = useRef<HTMLElement>(null);
   useEffect(() => {
@@ -188,8 +254,15 @@ function App() {
     void invoke<PlaybackStateView | null>("playback_state").then(setPlayback);
     void invoke<ConfigView>("get_config").then(setConfig);
     void invoke<HistoryView>("get_history").then(setHistory);
+    void invoke<DownloadsView>("downloads_state").then((v) => setDownloads(downloadsOf(v)));
 
     const unlisten = [
+      listen<DownloadsView>("downloads-changed", (e) => setDownloads(downloadsOf(e.payload))),
+      // One toast per run of downloads, not one per song of a playlist.
+      listen<[string, boolean]>("downloads-finished", (e) =>
+        e.payload[1] ? toast.error(e.payload[0]) : toast(e.payload[0]),
+      ),
+      listen<string>("premium-step", (e) => toast(`Premium audio: ${e.payload}`)),
       listen("library-loaded", () => {
         setLibraryLoaded(true);
         setBootstrapError(null);
@@ -204,6 +277,8 @@ function App() {
       listen<PlaybackStateView>("playback-state", (e) => setPlayback(e.payload)),
       listen("history-changed", () => void invoke<HistoryView>("get_history").then(setHistory)),
       listen<string>("radio-notice", (e) => toast(e.payload)),
+      // The settings page saved: the lyric offset and translation are read from this.
+      listen("config-changed", () => void invoke<ConfigView>("get_config").then(setConfig)),
     ];
     return () => {
       window.clearTimeout(refreshTimer.current);
@@ -290,7 +365,7 @@ function App() {
     }
     let live = true;
     setTranslateBusy(true);
-    invoke<{ lines: string[] }>("translate_lyrics", {
+    invoke<TranslationView>("translate_lyrics", {
       recordId: lyrics.recordId,
       lines: lyrics.lines.map((l) => l.text),
       useAi: translateMode === "ai",
@@ -434,6 +509,8 @@ function App() {
       const vid = t.video_id;
       const title = t.title ?? "the song";
       const isLiked = Boolean(vid && latest.current.liked.has(vid));
+      const isDownloaded = Boolean(vid && latest.current.downloads.downloaded.has(vid));
+      const downloading = Boolean(vid && latest.current.downloads.progress.has(vid));
       const albumId = t.album?.id ?? null;
       const artists = t.artists.filter((a) => a.id);
       const entry = extras.queueEntry;
@@ -476,6 +553,18 @@ function App() {
           disabled: !vid,
           onSelect: () => toggleLike(t),
         },
+        isDownloaded
+          ? {
+              label: "Remove Download",
+              icon: <Trash2 size={14} />,
+              onSelect: () => void call("delete_download", { videoId: vid }, "Download removed"),
+            }
+          : {
+              label: "Download",
+              icon: <ArrowDownToLine size={14} />,
+              disabled: !vid || downloading,
+              onSelect: () => void call("download_target", { target }, `Downloading ${title}`),
+            },
         SEPARATOR,
         {
           label: "Go to Album",
@@ -505,6 +594,7 @@ function App() {
       if (!p) return [];
       const count = p.count ?? 0;
       const ready = p.loaded && count > 0;
+      const synced = latest.current.downloads.synced.has(p.playlist_id);
       return [
         {
           label: "Play",
@@ -532,6 +622,31 @@ function App() {
           icon: <ListEnd size={14} />,
           disabled: !ready,
           onSelect: () => void call("queue_playlist", { index, next: false }, `Added ${p.title} to the queue`),
+        },
+        SEPARATOR,
+        {
+          label: "Download",
+          icon: <ArrowDownToLine size={14} />,
+          disabled: !ready,
+          onSelect: () => void call("download_playlist", { index }, `Downloading ${p.title}`),
+        },
+        synced
+          ? {
+              label: "Stop Keeping Synced",
+              icon: <RefreshCwOff size={14} />,
+              onSelect: () => void call("set_playlist_synced", { index, on: false }, `${p.title} is no longer kept synced`),
+            }
+          : {
+              label: "Keep Synced",
+              icon: <RefreshCw size={14} />,
+              disabled: !ready,
+              onSelect: () => void call("set_playlist_synced", { index, on: true }, `Keeping ${p.title} synced`),
+            },
+        {
+          label: "Remove Downloads",
+          icon: <Trash2 size={14} />,
+          danger: true,
+          onSelect: () => void call("delete_playlist_downloads", { index }, `Removed ${p.title}'s downloads`),
         },
         SEPARATOR,
         {
@@ -570,6 +685,11 @@ function App() {
         icon: <ListEnd size={14} />,
         onSelect: () => void withAlbum(id, (tracks) => void call("queue_tracks", { tracks, next: false }, "Album added to the queue")),
       },
+      {
+        label: "Download",
+        icon: <ArrowDownToLine size={14} />,
+        onSelect: () => void withAlbum(id, (tracks) => void call("download_tracks", { tracks }, "Downloading the album")),
+      },
       SEPARATOR,
       { label: "Go to Album", icon: <Disc3 size={14} />, onSelect: () => navigate({ kind: "album", id }) },
       SEPARATOR,
@@ -589,8 +709,8 @@ function App() {
   const paused = playback?.paused ?? true;
   const actions = useMemo<AppActions>(() => ({ navigate, toggleLike, menus, prefetch }), [navigate, toggleLike, menus, prefetch]);
   const appState = useMemo<AppState>(
-    () => ({ playlists, liked, currentTrackId, paused, route }),
-    [playlists, liked, currentTrackId, paused, route],
+    () => ({ playlists, liked, currentTrackId, paused, route, downloads }),
+    [playlists, liked, currentTrackId, paused, route, downloads],
   );
 
   // Stable, so the dialogs' memo holds through the 250ms playback tick.
@@ -616,6 +736,9 @@ function App() {
       if (at) void call("radio_target", { target: { kind: "library", playlist: at[0], song: at[1] } });
     },
     P: () => currentTrack?.video_id && setAddRequest({ track: currentTrack, create: false }),
+    w: () =>
+      currentTrack?.video_id &&
+      void call("download_target", { target: { kind: "track", track: currentTrack } }, `Downloading ${currentTrack.title ?? "the song"}`),
     "?": () => setShowKeymap(true),
     y: () => (nowPlaying ? setView("library") : openNowPlaying()),
     Escape: () => {
@@ -648,6 +771,11 @@ function App() {
       }
       // A dialog or menu owns the keyboard while it is open.
       if (overlayOpen()) return;
+      if ((e.metaKey || e.ctrlKey) && e.key === ",") {
+        e.preventDefault();
+        navigate({ kind: "settings" });
+        return;
+      }
       if (e.metaKey && (e.key === "[" || e.key === "]")) {
         e.preventDefault();
         if (e.key === "[") back();
@@ -689,7 +817,7 @@ function App() {
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [back, forward]);
+  }, [back, forward, navigate]);
 
   const searchFor = useCallback(
     (q: string) => {
@@ -700,6 +828,7 @@ function App() {
   );
 
   return (
+    <MotionConfig reducedMotion="user">
     <Tooltip.Provider delayDuration={500} skipDelayDuration={200}>
       <ActionsContext.Provider value={actions}>
       <StateContext.Provider value={appState}>
@@ -753,11 +882,23 @@ function App() {
                       </button>
                     </div>
                   )}
-                  <Content route={route} history={history} onPlayHistory={onPlayHistory} onRetry={retryPlaylist} />
+                  <Content route={route} dir={nav.dir} history={history} onPlayHistory={onPlayHistory} onRetry={retryPlaylist} />
                 </main>
-                {showQueue && (
-                  <QueuePanel entries={queue} onJump={onJumpQueue} onRemove={onRemoveQueue} onClear={onClearQueue} />
-                )}
+                <AnimatePresence initial={false}>
+                  {showQueue && (
+                    // Width, not a slide: the column beside it gives up its room as the panel takes it.
+                    <motion.div
+                      key="queue"
+                      initial={{ width: 0, opacity: 0 }}
+                      animate={{ width: "var(--queue-w)", opacity: 1 }}
+                      exit={{ width: 0, opacity: 0 }}
+                      transition={PANEL_TRANSITION}
+                      className="flex flex-shrink-0 justify-end overflow-hidden"
+                    >
+                      <QueuePanel entries={queue} onJump={onJumpQueue} onRemove={onRemoveQueue} onClear={onClearQueue} />
+                    </motion.div>
+                  )}
+                </AnimatePresence>
               </div>
             )}
 
@@ -806,6 +947,7 @@ function App() {
       </StateContext.Provider>
       </ActionsContext.Provider>
     </Tooltip.Provider>
+    </MotionConfig>
   );
 }
 

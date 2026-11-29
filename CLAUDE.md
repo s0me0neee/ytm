@@ -36,6 +36,7 @@ cargo run -p ytm-core --example cover_audit 300    # first 300 tracks
 cd gui && bun install
 cd gui && bun tauri dev     # dev build, opens a window
 cd gui && bun tauri build   # release bundle
+cd gui && bun run bindings    # regenerate src/bindings/*.ts from the Rust types (ts-rs)
 
 # Releases are cut by `dist` (cargo-dist) from a pushed tag: `v1.0.0` builds both
 # binaries for five targets and publishes one GitHub Release. Nothing is released
@@ -115,9 +116,11 @@ is not enough. `ytm-core/build.rs` finds it in one of two ways:
   (`brew install mpv`) and the distro package on Linux (`libmpv-dev`). On macOS that needs
   one more directory: Homebrew's `mpv.pc` requires `libarchive`, which is keg-only, so
   `pkg-config mpv` fails with "Package 'libarchive' … not found" and the link then fails
-  with `library 'mpv' not found` — while `cargo check`, which never links, passes. Add
-  `$(brew --prefix libarchive)/lib/pkgconfig` to `PKG_CONFIG_PATH`. `brew link mpv`
-  changes nothing; mpv is already linked.
+  with `library 'mpv' not found` — while `cargo check`, which never links, passes. So when
+  pkg-config fails on macOS, `build.rs` asks `brew --prefix mpv` for the library directory
+  instead (`homebrew_libmpv`), and no shell setup is needed. A shell profile line exporting
+  `PKG_CONFIG_PATH` was the old answer and failed in any terminal that hadn't loaded it.
+  `brew link mpv` changes nothing; mpv is already linked.
 
 [mpv-win]: https://github.com/shinchiro/mpv-winbuild-cmake/releases
 
@@ -147,7 +150,11 @@ beside the workflows rather than in them because GitHub parses anything under
 - **The GUI's frontend.** `tauri::generate_context!()` embeds `frontendDist` at *compile*
   time, and `beforeBuildCommand` is run by the tauri CLI — which dist is not, it builds with
   plain cargo. So `bun run build` has to have run before `dist build`, on every runner, or
-  `ytm-gui` compiles against a `gui/dist` that does not exist. `--ignore-scripts` on the
+  `ytm-gui` compiles against a `gui/dist` that does not exist. The CLI also turns on tauri's
+  `custom-protocol` feature, without which tauri's build script makes a *dev* build whose
+  window loads `devUrl` and stays blank — so `gui/src-tauri/Cargo.toml` asks dist for it
+  (`[package.metadata.dist] features`), and a hand-run `cargo build -p ytm-gui` needs
+  `--features custom-protocol` too. `--ignore-scripts` on the
   install is deliberate: `react-devtools` drags in electron, whose postinstall downloads
   ~100MB and fails silently (above), and nothing in `bun run build` touches it. Node is
   still set up beside bun: `vite` and `tsc` carry a `node` shebang, which `bun run` honours.
@@ -216,7 +223,8 @@ First-run setup goes the same way: the prompts finish and the TUI opens, rather 
 with an instruction to start the app again. It counts as that one renewal, since cookies
 seconds old are not a session worth fetching afresh.
 Config lives in `~/.config/yt-music-tui/` (`browser.json`, `queue.json`, `settings.json`,
-`lyrics.json`, `translations.json`, `history.json`, `config.toml`, `app.log`). Everything but `config.toml`
+`lyrics.json`, `translations.json`, `history.json`, `downloads.json`, `library.json`,
+`config.toml`, `app.log`, and `premium/` once Premium audio is set up). Everything but `config.toml`
 is written by the app; `config.toml` is the hand-edited one, read once at startup by
 `config.rs`. The directory is `0700` and the files in it `0600`, re-applied by
 `ensure_config_dir` on every startup rather than only at creation — `browser.json` holds the
@@ -279,11 +287,36 @@ tools/           not a member and not shipped — see `macos-check` above
   `Config` through `Player::new` — so the two frontends share one signal path rather than
   each configuring mpv for itself.
 
-  Related but *not* solved here: loudness varies by **7.8 LU** across the same five tracks
-  (−8.6 to −16.4 LUFS), which is the more audible defect and wants normalisation rather than
-  limiting. YouTube ships a per-track figure for it, but `yt-dlp -j` does not expose it — no
-  field matching loud/volume, top level or per format — so it would have to be measured or
-  read out of the player response directly.
+  **Loudness is normalised by gain alone**, ahead of the limiter. Songs measured from
+  −6.8 to −16.4 LUFS, a 7.8 LU spread, and that is the more audible defect. `af_chain`
+  puts a `volume=…dB:precision=float` before `alimiter`. A gain is a plain multiply in mpv's
+  float pipeline, so it reshapes nothing, unlike limiting. A loud master turned down to
+  `audio.loudness-target` (−14 LUFS) also comes off the ceiling, so the limiter rarely has
+  anything left to do. `Audio::gain_db` never turns a song *up*. A boost would push peaks
+  into the limiter, and YouTube gives no peak figure to say how far one could go.
+  The figure comes from `loudness.rs`. Online it is YouTube's own measurement: a signed-in
+  `player` request carries `trackAbsoluteLoudnessLkfs`, which yt-dlp never reads. An
+  anonymous request is `UNPLAYABLE` with no `audioConfig`. For a download it is ffmpeg's EBU
+  R128 integrated loudness, measured when the file is made and kept in `downloads.json`, so
+  normalising works offline. The two agree: −6.98 from YouTube, −7.0 from ffmpeg on the same
+  song. `spawn_loudness` asks on every `Play` and `PlayFile` whose figure isn't in
+  `Shared::loudness`, and on a `Prefetch` that gets past `MAX_PREFETCH` (the TUI prefetches per
+  cursor move, and a held `j` would otherwise be a request per row), so a queued song's figure is
+  there before it starts. Nothing is asked with `audio.normalize` off. Player passes a download's
+  stored figure to the engine and keeps only the path itself. The chain is
+  set before `loadfile`, and re-set if an answer lands for the song already playing.
+  `set_af` skips a chain that hasn't changed, since each set rebuilds mpv's filters.
+
+  **Premium streaming**: with `audio.premium` on, the provider installed and a session, a
+  resolve runs signed in (`SignIn`: the cookie jar plus the provider's *server* arguments)
+  and asks for `774/141/251`, which is Opus at ~260 kbps for most songs. Only the server is
+  used here: the script mode's ~9s per resolve is too long to keep someone waiting on a song.
+  Through the server it measured ~4s, *faster* than anonymous: Premium URLs have no warm-up
+  window, while anonymous ones are ~2.5s plus ~3s of it. The first signed-in failure clears
+  `Shared::premium` for the session, as downloads do, and so does having no session or no
+  server to sign in with; `Cmd::Audio` from the settings page
+  sets it again. Each resolve reports its format (`--print "%(acodec)s %(abr)s"`), which
+  `AudioState::quality` carries to the player bar ("Opus 266k").
 
   `pending_resolve` is the song a yt-dlp resolve is running for, and
   it is cleared only where that resolve is answered — never on an mpv event, which belongs
@@ -298,6 +331,24 @@ tools/           not a member and not shipped — see `macos-check` above
   microseconds, so for that window every figure in it belonged to the track playing a moment
   ago. `total` is the one that did damage: a plausible length for the wrong song, and lyrics
   are ranked mostly on which record's length is closest. See `measured_duration` in `app.rs`.
+
+  A downloaded song never touches yt-dlp: `Cmd::PlayFile` hands mpv the path. A streamed one
+  can carry its file as a fallback (`Cmd::Play`'s second field), loaded instead of mpv's
+  ytdl_hook when the resolve fails — which is what the network dropping mid-session looks
+  like. `player::source` is the choice between them, apart from the player so it tests
+  without mpv: a file plays from disk when `play_downloads` is on or the session is offline,
+  streams with the file as fallback otherwise, and offline with no file is `Unavailable`.
+  `Player::prefetch` skips anything that won't stream.
+
+  A resolved URL is checked before mpv gets it (`serves_whole`), and two kinds of 403 are told
+  apart there. A **fresh** URL refuses every request for about 3s after yt-dlp returns it
+  (2.5–3.1s, measured on four songs), so a refused small chunk means *wait and ask again*:
+  only the chunk is polled while it warms up, and the whole file is asked once it serves.
+  Asked at once, every resolve looked dead, and a track took ~17s or never played. A URL that
+  serves a chunk but refuses the whole file is YouTube's chunk-only experiment, which no
+  wait fixes, so that one is resolved again. A cache miss stops mpv while it resolves;
+  otherwise the previous song played on under the new one's title. A prefetched URL is past
+  its warm-up by the time it is played, which is what keeps `n` instant.
 - **`player.rs`** — `Player`: queue, play modes, volume/mute, song-end advance. Leaving
   Shuffle restores the order the queue had before it (`unshuffled` + `reorder_to`), rather
   than sorting: a queue built by hand with `a` has an order the user chose, and across
@@ -586,6 +637,61 @@ tools/           not a member and not shipped — see `macos-check` above
   same host, and a client apiece was a TLS handshake apiece. `fetch` is `decode` over
   `fetch_bytes`, split apart because the macOS media backend needs the raw JPEG and should
   get it through the same client and the same ceiling as the terminal's own covers.
+- **`download.rs`** — downloads for offline play. yt-dlp writes each song **as served, never
+  re-encoded** (`-x --audio-format best` only changes the container), tagged and given a
+  square cover by ffmpeg where it is installed, into `[download] dir` (default `YT Music` in
+  the OS's music folder), **all in that one folder**, as `Artist - Title [id].ext`
+  (`target_stem`) — flat so the whole collection is browsable in place, the id keeping two
+  songs of one name apart, and `clean` keeping the name legal on every filesystem. Format order is
+  `141/251/…` signed in (Premium's 256 kbps AAC, which also plays in Apple's players where
+  Premium's Opus 774 would not) and `251/…` anonymously. Signed in means a `--cookies` file
+  written from `browser.json` (`cookies_txt`, a 0600 temp in the config dir, gone when the run
+  ends); the first signed-in failure clears `premium` for the session, so a broken setup costs
+  one attempt, not one per song. Two run at once (`PARALLEL`), progress parsed off yt-dlp's
+  own `--progress-template`. Lyrics are fetched after the file and written to
+  `lyrics/<same name>.lrc` (`lyrics_path`, `LYRICS_DIR`) — the **one** copy, which other
+  players can read and the app reads back offline (`Downloads::lyrics`). The name is the
+  audio's stem plus `.lrc`, never `with_extension`, which would cut a title like
+  `Mr. Brightside` at its dot. `StoredLyrics::to_lrc` writes `[ti:]`/`[ar:]`/`[al:]`, a
+  `[lrclib:<id>]` tag (what keys an AI translation in `translations.json`, so offline shows
+  that too), `[length:]`, then timed lines, untimed plain lines, or `[instrumental:yes]`;
+  `from_lrc` refuses a file without the `lrclib` tag, so an `.lrc` the app did not write is
+  never mistaken for one. `downloads.json` holds no lyrics of its own.
+  `Downloads` is the index: each song's file and format, and *why* it is kept — `manual`, or
+  the synced playlists holding it. `sync` brings it in line with a synced playlist's tracks
+  as just fetched: what to download, and **orphans**, songs kept only for playlists that have
+  since dropped them, which are offered for deletion rather than deleted. `contains` is the
+  index alone (cheap enough per row per frame); `file` also checks the disk. `remove` deletes
+  the file and its `.lrc`, leaving both folders in place. `write_lyrics` replaces a downloaded
+  song's `.lrc` when another record is shown for it online (a `c` choice, say), so offline
+  shows what was last seen. `offline_library` is what an offline
+  start shows: the `library.json` snapshot cut down to downloaded tracks, playlists left empty
+  dropped, and a synthetic `Downloads` playlist (`__downloads__`) holding every download, since
+  songs from search or an album page belong to no playlist of the user's.
+- **`premium.rs`** — what Premium's 256 kbps needs and yt-dlp can't do alone. Signed in,
+  YouTube serves those formats only with a **PO token**; bgutil's provider makes them — a
+  yt-dlp plugin plus a token script run by node or deno. `install` puts both in `premium/` in
+  the config dir, **pinned and checked**: the plugin zip against its sha256, the script cloned
+  at the release's commit and built with the user's own runtime (`npm ci` + `tsc`, or `deno
+  install`). Each yt-dlp run is then pointed at them (`yt_dlp_args`: `--plugin-dirs`,
+  `server_home`), so the user's own yt-dlp setup is never touched. `npm ci` runs third-party
+  install scripts, which is why `install` only ever runs on a deliberate act — a second `S`
+  in the TUI, the sidebar's **Set up** button in the GUI. `Status::check` names what's missing: yt-dlp older than `MIN_YT_DLP` (2026.11.23,
+  the first whose challenge solver handles YouTube's November 2026 player — before it, signed
+  in finds no audio at all), no deno or node, or the provider not installed. Measured working:
+  format 141, AAC at 256 kbps, square cover and tags, about 7s a song.
+  The provider also runs as a **server** (`server_args`), started on first use on bgutil's
+  port 4416 and stopped by `stop_server` when either frontend quits. It keeps its runtime
+  and token minter warm, so a signed-in resolve takes ~4s rather than the ~9s of a fresh
+  deno per run. `ping` checks for bgutil's own `/ping` reply, not just an open port, so a
+  server left behind by a crash is reused and anything else on the port is left alone.
+  Streaming uses only the server; downloads fall back to the script. A server that fails to
+  start sets `SERVER_FAILED`, so later runs don't each wait `SERVER_START` again; `stop_server`
+  (which `install` calls) clears it. The TUI stops the server on every exit path, errors included.
+- **`ytdlp.rs`** — which yt-dlp runs: the **newest** on `PATH`, not the first. Homebrew lagged
+  at 2026.10.26 while 2026.11.23 fixed the solver, and `~/.local/bin` (uv, pipx) sorts after
+  `/opt/homebrew/bin`, so `PATH` order alone left the app on a release that couldn't play.
+  Playback, mpv's ytdl_hook, downloads and `premium::Status` all ask it.
 - **`persistence.rs`** — all through `write_private` (above), since these are written on the
   way out, when an interrupted write is most likely. `queue.json`, `settings.json` (volume), `lyrics.json` (manual lyric
   choices, keyed by video ID), `translations.json` (**AI** translations, keyed by lrclib
@@ -600,6 +706,14 @@ tools/           not a member and not shipped — see `macos-check` above
   files those back with `place_search_result`, which is why it takes the library mutably;
   it does so only once the outcome is `Ready`, so a queue still waiting on a playlist files
   nothing. An older `queue.json` has no `track` and its search entries still drop, as before.
+
+  `lyrics.json` is the manual choices and nothing else: a downloaded song's words live in its
+  `.lrc` under the download folder (see `download.rs`), not here. A `lyrics.json` from the
+  short-lived build that kept `matched`/`records` in it still loads, the extra fields ignored.
+  `library.json` is the snapshot an offline start reads, written on exit by an online session
+  (`library_snapshot`); a playlist that failed to load this time keeps last time's copy rather
+  than vanishing from it. `settings.json` gained `play_downloads`, the online choice between a
+  download and the stream.
 
   `translations.json` holds **one translation per lrclib record**, and the rules around it
   are all consequences of that. *Only the AI ones are in it*: the free endpoint costs
@@ -674,8 +788,24 @@ tools/           not a member and not shipped — see `macos-check` above
   scale — and the sign flip is clamped *after* it rather than beside it, since `40` is both
   wrongly signed and out of range and a chain that fixed only the first left −40 dB standing,
   which `alimiter` rejects outright and so leaves no limiter at all.
-  `remember_cookie_browser` writes back through `toml_edit`, so the user's comments and
-  formatting survive — this is the one file the app both reads and writes.
+  `audio.premium`, `audio.normalize` and `audio.loudness-target` (clamped to
+  `LOUDNESS_TARGET_RANGE`, −24 to −6) are the rest of the audio section, described under
+  `playback.rs`.
+  `download.dir` (`~` expanded; blank means the default) and `download.premium` (try the
+  signed-in formats first) configure `download.rs`.
+  `remember_cookie_browser` is `Settings::read`, one field changed, `Settings::write`, so the
+  user's comments and formatting survive — this is the one file the app both reads and writes,
+  and it has one writer.
+  `Settings` is the file *as written*, for the GUI's settings page: unvalidated, since a page
+  has to show what was chosen (AI on with no key behind it) rather than what the app made of
+  it. `Config::from_table` reads through it, so there is one mapping from keys to values.
+  `Settings::entries` is the one list of (section, key, value): `edit` writes from it and
+  `unknown` checks the file against it, so a new setting is added to the struct, `Default`,
+  `from_table`, `config()` and that list, and nowhere else.
+  `Settings::write` sets only the keys that differ from the file, through `toml_edit`, and
+  keeps the comment beside a replaced value (`put` copies the old value's decor), so a save
+  from the page leaves the file as hand-editable as it was. A file that isn't valid TOML is
+  an error rather than a save, since writing over it would lose whatever the user meant.
 
 ### `tui/`
 
@@ -752,8 +882,20 @@ tools/           not a member and not shipped — see `macos-check` above
     section queued behind (`place_off_library` + `Player::play_list`, as the GUI's
     `play_tracks`); on an artist or album it opens that page. `a`/`A` queue a track,
     `Tab`/`Shift+Tab` jump a section, `/` returns to the query line.
-  - **Result lists** (`Items`) are what search and the pages share: `Item` is a heading, a
-    track or a card, and the cursor steps *over* headings (`step`, `jump_section`), so a
+  - **Suggestions** while typing, as the GUI's dropdown has: `search::suggestions` once
+    typing pauses for `SUGGEST_AFTER` (150ms, the GUI's debounce), asked from the event
+    loop's tick (`ask_suggestions`) since the pause is the trigger and no key marks it.
+    Answers are cached per trimmed input, so backspacing shows a known list at once, and one
+    for an input since retyped is filed but not shown. They take the panel over the last
+    results — completions, then artists and albums, then songs — with **nothing
+    highlighted**, so `↵` searches what was typed unless `↓` chose a row. Only the arrows
+    move, since every letter has to type; `↑` off the first row returns to the field. A
+    chosen row acts as its kind does elsewhere: a completion (`Item::Query`) runs, a card
+    opens its page, a song plays its section. `Esc` closes the list first and the search
+    second, as the GUI's field does. While typing, the hint bar names only `↵`, `↑`/`↓`
+    and `Esc`, since `?` and space are characters there.
+  - **Result lists** (`Items`) are what search, suggestions and the pages share: `Item` is a
+    heading, a track, a card or a completion, and the cursor steps *over* headings (`step`, `jump_section`), so a
     selected row is never a label. `section_tracks` is the run of tracks around the cursor —
     an album, a page's top songs, search's songs — which is what `↵` queues.
     `render_item_list` draws one, with the detail column beside it where covers can be
@@ -802,6 +944,32 @@ tools/           not a member and not shipped — see `macos-check` above
     type an `h` — but once there are results to move through, `h`/`l` are the ordinary panel
     keys and focus returns to the playlists, exactly as in lyrics mode. Running a query moves
     focus to the results, or a search started from the playlists panel would land there.
+  - **Downloads** live in `app/downloads.rs`, a second `impl App` in a child module, so they
+    reach `App`'s fields without `app.rs` growing further. `w` downloads the selected song (the
+    same `selected_track` rule as `P` and `R`), or on the playlists panel the whole playlist
+    once; `W` keeps a playlist synced, or in a result list downloads the row's section — a
+    whole album; `X` pressed twice deletes the selected download, or on the playlists panel
+    the orphans a sync left (else that playlist's downloads); `O` switches between playing
+    downloads from disk and streaming them; `S` checks Premium audio and, when the provider is
+    all that's missing, installs it on a second press — the one consent it asks for, since it
+    runs npm or deno install. A synced playlist is synced again every time it is fetched
+    (`sync_playlist`, from `drain_song_channel`). Downloaded rows read `↓ 3:45` and rows in
+    flight their percentage, in the duration column; a synced playlist's name gets a `↓`; the
+    player bar says how many are left and `disk` when the song playing is a file. Search and
+    page rows can't call into `App` from `render_item_list`, a free fn holding the list
+    mutably, so `item_marks` works their marks out first. A lyrics record shown online for a
+    downloaded song is written to its `.lrc` (`keep_lyrics_if_downloaded`, from
+    `remember_lyrics`, which every result passes through), so offline shows what was last seen
+    online.
+    **Offline** is decided in `main.rs`: `get_playlists` failing with anything but an expired
+    session, *and* something downloaded, starts the app on `offline_library` instead of
+    quitting. The playlists header says `offline`; search, radio, pages, likes, adds, removes,
+    the lyrics picker and refetches each say they need a connection (`offline_refuses`);
+    lyrics come from the download's `.lrc` (`offline_lyrics`). Two things are **not written** offline,
+    since each would lose data: `library.json` (the loaded library is only its downloaded
+    part) and `queue.json` (a restored queue offline is only its downloaded entries — saving it
+    turned a 196-song queue into one song, caught in testing). Simulate it with
+    `HTTPS_PROXY=http://127.0.0.1:9 ytm`, which leaves mpv playing files untouched.
   - **Now playing card**: in lyrics mode the *playlists* column is given over to the playing
     track — cover centred, then title (Green, since green is what this app means by playing),
     artist, album, a short rule and the length. You are reading rather than browsing at that
@@ -870,7 +1038,7 @@ The frontend is laid out by what it is: `App.tsx` holds state, navigation and th
 builders; `views/` is one file per page (`HomeView`, `PlaylistPage`, `SearchPage`,
 `AlbumView`, `ArtistView`, `NowPlayingView` with `LyricsPanel`/`LyricsPicker`);
 `components/` the shared pieces (`TrackList`, `PlayerBar`, `Transport`, `PlaylistNav`,
-`QueuePanel`, `SearchBox`, `Shelf`, `SongGrid`, `CardActions`, `Menu`, `Modal`, `Tip`, …); `types.ts` mirrors the backend's views; `api.ts`'s
+`QueuePanel`, `SearchBox`, `Shelf`, `SongGrid`, `CardActions`, `Menu`, `Modal`, `Tip`, …); `types.ts` re-exports the backend's types from `bindings/`, which `ts-rs` generates from the Rust (`bun run bindings`, also run by `cargo test`) and nobody edits — so a field renamed in Rust is a `tsc` error rather than an `undefined` at runtime; only frontend-only types (`Route`) are written there by hand; `api.ts`'s
 `call` is `invoke` with a toast on failure, which is how every error reaches the user — there is
 no error box. `context.ts` is two contexts: `ActionsContext` (`navigate`, `toggleLike`, the
 menu builders — never changes) and `StateContext` (playlists, the liked set, the playing track,
@@ -878,11 +1046,36 @@ the route — changes on real events, never on the 250ms tick). They are split s
 a heart, which only needs an action, is not re-rendered by a like or a track change.
 `App`'s middle column is a memoised `Content` for the same reason.
 
-**Interaction is instant, on purpose.** No hover or press effect has a CSS transition: a 120ms
-fade on a row's hover background read as the highlight lagging the pointer, on the way in and
-on the way out, and Tailwind's `transition` utility put 150ms on every button. The rule in
-`App.css` is that transitions are for things that *move* (the queue panel sliding the player,
-the lyric sheet), never for feedback. A click is kept cheap the same way: `TrackRow` is
+**Everything animates, and feedback arrives fast and leaves slowly.** An earlier build had no
+hover transitions at all, because a symmetric 120ms fade read as the highlight lagging the
+pointer. The rule now is asymmetric, from `App.css`'s motion tokens: a hover takes
+`--hover-in` (70ms) to arrive and `--hover-out` (220ms) to leave. That rule lives in `@layer base`
+for every button, link, label, input and row, so a component's own `transition` (the lyric
+lines, the rail) still wins. A row's or card's hidden controls use the fast duration while their
+*ancestor* is hovered, or they would appear a beat behind it. Moving through a menu or the
+search suggestions is instant (`transition-duration: 0ms` on the highlighted item), and only
+the item left behind fades. Press is a spring in `scale` (`.btn`, `.btn-icon`, `.round-control`,
+`.card-action`, …). `motion`'s curves come from `easing.ts`, the numbers behind `--ease-out`
+and `--ease-panel`, and the queue panel animates to `var(--queue-w)` itself. A list's stagger
+stops at the 30th row, past which rows are off screen and a long playlist would start an
+animation per row. `NavHighlight` is memoised, since a `layoutId` element measures itself on
+every render and the sidebar renders once per download percent.
+Keyframes animate `translate`/`scale` rather than `transform`, since Tailwind 4's translate
+utilities are the `translate` property and an animation with fill would override one.
+Pages enter from the side they are navigated towards (`Content`, keyed by route, with `dir`
+from the nav stack) and never exit, since an exit would hold the old page while the column
+scrolls to the top under it. A page's sections, a list's rows and a shelf's cards rise in a
+stagger (`.stagger`, and `.route-view` for sections). Every child carries the same animation
+*name* and only the delay varies with `nth-child`, so a row renumbered by a removal never
+replays it. The sidebar's current item is one `motion` element (`NavHighlight`, a `layoutId`)
+that slides between items. The queue panel opens by *width* on the rail's own curve, so the
+column and the island give way together. Radix menus, tooltips and dialogs animate on
+`data-state="closed"` as well as open, and Radix holds them mounted until that ends.
+Play/pause, mode, mute and the heart turn in when their icon changes (`.icon-swap`,
+`.heart-pop`, keyed by state), and the player bar's title and cover rise in on a track change.
+`prefers-reduced-motion` collapses all of it: a media query for CSS, and
+`MotionConfig reducedMotion="user"` for `motion`.
+A click is kept cheap the same way: `TrackRow` is
 memoised on plain values (`play`, `liked`, `number`) behind handlers that read the list's
 latest state through a ref, and selection is a `data-selected` attribute moved on the DOM, so
 clicking a row in a 190-row playlist re-renders nothing. Measured click-to-frame went from a
@@ -1024,7 +1217,7 @@ stored copy: if the song is still where it was played from it is played there, s
 and the rest of that playlist behave exactly as from the library, and only a playlist that is
 gone (or a search track that never had one) falls back to `place_search_result`. The
 frontend's home page is `HomeView`, the route the app starts on; its sidebar entry is
-highlighted like a playlist's, instantly (it used to slide, which read as lag). A companion list of recently played *playlists* was built and then removed — the
+highlighted like a playlist's, by the same sliding `NavHighlight`. A companion list of recently played *playlists* was built and then removed — the
 `playlists` field went with it, and an older `history.json` still carrying one loads fine,
 since serde ignores what it no longer knows about.
 
@@ -1068,7 +1261,11 @@ The window's own title bar is hidden on the two platforms that have been looked 
 each gets there differently. macOS keeps its decorations and hides the bar with
 `titleBarStyle: "Overlay"`, which is what leaves the traffic lights floating over the
 app's own header (`IS_MAC` and the `pl-20` beside it in `App.tsx` are the space reserved
-for them; the header is 54px tall so its contents centre on the lights' y = 27). Linux has no equivalent — GTK either draws a title bar or it doesn't — so
+for them; the header is 54px tall so its contents centre on the lights' y = 27). The lights
+are put there by `traffic_lights.rs`, not by `trafficLightPosition`: wry re-applies that only
+on a redraw, AppKit's layout passes put the buttons back at the default spot without one
+(wry #1747), and a release build showed them 8pt above the header's midline. So the app sets
+the frames itself, at setup, page load, and every resize, focus, theme or scale change. Linux has no equivalent — GTK either draws a title bar or it doesn't — so
 `tauri.linux.conf.json` sets `decorations: false`, and the header carrying
 `data-tauri-drag-region` becomes the only way to move the window. Resizing still works:
 tao hit-tests a 5px border on an undecorated GTK window and starts the drag itself. What
@@ -1087,6 +1284,43 @@ the bar. Inside the layer a utility always wins, which is what markup expects. K
 classes in it. The design tokens are in `@theme`: colours, and a type scale (`text-label`
 11px, `text-meta` 12, `text-body` 13, `text-heading` 15, `text-title` 24, `text-display` 30,
 `text-lyric`/`text-lyric-sub`) that every size in the app is one of — no `text-[13px]`.
+
+`downloads.rs` is the TUI's `app/downloads.rs` over again, as commands: the same
+`ytm_core::download` rules, so a song downloaded in one frontend is downloaded in the other
+(one `downloads.json`, one folder of `.lrc`s). `DownloadState` sits in `AppState` — the index,
+progress, orphans and the `offline` flag, each a leaf lock never held while taking the library
+or the player. `spawn_listener` drains the downloader for the life of the app and emits
+`downloads-changed` with the whole `DownloadsView` (the page holds it as sets in
+`StateContext`, so a row's marker is one `has`), plus one `downloads-finished` toast per run
+of downloads rather than one per song. `sync_playlist` runs from the song-batch loop, so a
+synced playlist syncs every time it is fetched. The page's side: "Download" / "Remove
+Download" on a song's menu, "Download", "Keep Synced" and "Remove Downloads" on a playlist's,
+"Download" on an album's; `TrackRow` takes a plain `download` prop (`"done"`, a percent, or
+`null`) so its memo holds; `w` downloads the playing song; and the sidebar's Downloads section
+holds the play-from-disk switch, Premium audio's status with its **Set up** button (the GUI's
+consent for `premium::install`, as `S`-twice is the TUI's), and the orphans' removal.
+**Offline** is `library::start_offline`: a failed `get_playlists` with something downloaded
+loads `offline_library`, keeps the client so network commands fail with "Offline — this needs
+a connection" from `actions::client`/`search::client`/`radio::start` rather than with a
+transport error, and the sidebar says so. `persist::save` writes neither `queue.json` nor
+`library.json` offline, for the reason the TUI doesn't; online it writes the library snapshot.
+`get_lyrics` answers from the download's `.lrc` offline and rewrites it online when another
+record is shown, as does `choose_lyrics`. `setup` is out of `run` now, since the command list alone took `run`
+past clippy's hundred lines.
+
+**Settings** (`settings.rs`, `views/SettingsPage.tsx`, `⌘,` or the sidebar's foot) is
+`config.toml` as a page. Every change is saved as it is made: switches and menus at once,
+text and numbers on Enter or blur, and Esc puts the field back. `save_settings` writes, reloads
+`Config`, and applies it to the running app wherever it can. The limiter goes through
+`Player::set_audio` → `Cmd::Audio`, which swaps mpv's `af` mid-song. The command is async and
+runs through `off_main`, since a save is a read, an fsync'd write and a reload. The download folder
+and Premium go through `Downloader::configure`, which also re-arms a Premium the session had
+given up on. Everything that reads `AppState::config()` (translation, the AI flag) changes at
+once, and `config-changed` has the window fetch `get_config` again for the lyric offset. Only
+`ui.covers`, the terminal app's, waits for a restart, and the page says so. `aiKeyFound` is
+checked against *this process's* environment, because a windowed app opened from the Dock
+does not inherit a shell's exports — the usual reason `I` quietly falls back to the free
+translator.
 
 `init_logging` opens `app.log` in the config directory, truncating, at the level and in the
 format `tui/src/main.rs` uses. Without it every `log::` line in `ytm-core` is discarded, and a
@@ -1131,7 +1365,12 @@ Lyrics mode off ⇒ unchanged 200 ms, so there is no idle cost.
 | `P` | Add the selected song (or the playing one in lyrics mode or the playlists panel) to one of your playlists, or to a new one |
 | `g` / `G` | Open the selected song's album / artist page (`Esc` goes back) |
 | `Tab` / `Shift+Tab` | (in search results or an artist page) Next / previous section |
-| `s` | Search YouTube Music (`↵` play or open, `a` queue, `P` add to a playlist, `/` edit query) |
+| `w` | Download the selected song; on the playlists panel, the whole playlist once |
+| `W` | Keep the highlighted playlist synced (or stop); in search or a page, download the whole section — an album |
+| `X` | Delete the selected song's download (twice); on the playlists panel, downloads a synced playlist dropped, else that playlist's |
+| `O` | Play downloaded songs from disk, or stream them (remembered) |
+| `S` | Premium audio: say what's missing; a second press installs the token provider |
+| `s` | Search YouTube Music (suggestions while typing, `↑`/`↓` to pick one; `↵` play or open, `a` queue, `P` add to a playlist, `/` edit query) |
 | `y` | Toggle lyrics panel |
 | `c` | (in lyrics mode) Choose a different lrclib record |
 | `i` | (in lyrics mode) Toggle the translation under each line, from the free endpoint |
@@ -1267,6 +1506,15 @@ and pin.
 `tauri-plugin-opener` and `tauri-plugin-clipboard-manager` are used from Rust only, through
 `actions.rs`'s own commands; no capability grants the page their JS commands, so the page
 can open and copy only what those commands validate.
+
+**`ts-rs 12`** writes `gui/src/bindings/`. It is a *dev*-dependency of `ytm-gui` and an
+optional one of `ytm-core` (feature `ts`, turned on only by `ytm-gui`'s dev-dependency), so
+neither shipped binary carries it. `bindings.rs`'s `export_bindings` test lists the root types
+and exports them with everything they reference; a new type the page receives goes in that
+list and gets `#[cfg_attr(test, derive(ts_rs::TS))]` (`feature = "ts"` in `ytm-core`).
+`ytmusicapi`'s `Artist`/`Album` are another crate's, so `library::ts` mirrors them and the
+fields holding them say `ts(as = …)`. Large integers export as `number`, not `bigint`, since
+JSON arrives as numbers.
 
 The frontend's libraries: Radix (`react-context-menu`, `react-dialog`, `react-tooltip`,
 `react-slider`) for the parts with real keyboard and focus behaviour to get right — menus with

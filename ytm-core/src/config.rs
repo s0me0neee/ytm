@@ -4,7 +4,7 @@
 //! that is missing, unreadable or malformed falls back to those defaults with a
 //! warning in the log: a typo in a config file must never stop the music.
 
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::session::config_toml_path;
 
@@ -13,7 +13,7 @@ use crate::session::config_toml_path;
 /// Sync corrections are fractions of a second; anything past half a minute is a
 /// typo (a millisecond value, most likely) rather than an intention, and would
 /// leave the panel showing lyrics from a different part of the song entirely.
-const MAX_LYRICS_OFFSET: f64 = 30.0;
+pub const MAX_LYRICS_OFFSET: f64 = 30.0;
 
 /// How far below full scale [`Audio::headroom_db`] may be asked to sit.
 ///
@@ -21,7 +21,11 @@ const MAX_LYRICS_OFFSET: f64 = 30.0;
 /// bottoms out at 0.0625, which is −24 dBFS, and a value past it is rejected
 /// by the filter rather than clamped by it — leaving mpv with no filter at
 /// all, which is the one outcome this setting exists to prevent.
-const MIN_HEADROOM_DB: f64 = -24.0;
+pub const MIN_HEADROOM_DB: f64 = -24.0;
+
+/// The range [`Audio::loudness_target`] may be set in, in LUFS: quieter than
+/// broadcast's −24 is mostly noise floor, louder than −6 leaves nothing to normalise.
+pub const LOUDNESS_TARGET_RANGE: (f64, f64) = (-24.0, -6.0);
 
 /// Written on a fresh install, and in place of the bare header that older
 /// versions left behind. Every setting is commented out at its default, so the
@@ -73,6 +77,22 @@ pub const TEMPLATE: &str = "\
 # The browser yt-dlp reads cookies from. Filled in for you the first time you
 # set up with one; edit it if you switch browsers.
 #cookie-browser = \"firefox\"
+
+[audio]
+# Hold loud masters under full scale instead of letting them clip, this far
+# below it. Quiet songs pass through untouched.
+#limiter = true
+#headroom-db = -1.0
+# Stream Premium's 256 kbps formats when signed in and the token provider is
+# set up (`S` in the terminal app, Set up in the window). Anonymous otherwise.
+#premium = true
+# Turn loud songs down to the same loudness, by gain alone, using the figure
+# YouTube measured for each one (or ffmpeg's, for a download). Never turns a
+# song up, so nothing is pushed into the limiter.
+#normalize = true
+# The loudness songs are brought down to, in LUFS. -14 is what most streaming
+# services use; -10 keeps more of a loud master's level.
+#loudness-target = -14.0
 ";
 
 /// The one-line file older versions wrote. Recognised so it can be replaced
@@ -100,30 +120,53 @@ fn seconds<'de, D: Deserializer<'de>>(de: D) -> std::result::Result<f64, D::Erro
 #[derive(Deserialize)]
 struct Seconds(#[serde(deserialize_with = "seconds")] pub f64);
 
-/// Every section and key this file understands, so a misspelling can be
-/// pointed out instead of silently doing nothing.
-const KNOWN: &[(&str, &[&str])] = &[
-    (
-        "lyrics",
-        &[
-            "offset",
-            "translate-to",
-            "ai-translation",
-            "ai-model",
-            "ai-key-env",
-        ],
-    ),
-    ("ui", &["covers"]),
-    ("auth", &["auto-reauth", "cookie-browser"]),
-    ("audio", &["limiter", "headroom-db"]),
-];
-
 #[derive(Debug, Clone, Default)]
 pub struct Config {
     pub lyrics: Lyrics,
     pub ui: Ui,
     pub auth: Auth,
     pub audio: Audio,
+    pub download: Download,
+}
+
+/// Where downloads go, and whether to try the signed-in formats first.
+#[derive(Debug, Clone)]
+pub struct Download {
+    /// `~` is expanded. Defaults to a folder in the OS's own music directory.
+    pub dir: std::path::PathBuf,
+    /// Ask yt-dlp for the Premium 256 kbps AAC with the session's cookies
+    /// before the anonymous Opus. Falls back by itself when that gets nothing.
+    pub premium: bool,
+}
+
+impl Default for Download {
+    fn default() -> Self {
+        Self {
+            dir: default_download_dir(),
+            premium: true,
+        }
+    }
+}
+
+/// `YT Music` in the music folder: `~/Music` on macOS and Windows, the XDG
+/// music directory on Linux, `~/Music` wherever the OS names none.
+#[must_use]
+pub fn default_download_dir() -> std::path::PathBuf {
+    dirs::audio_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join("Music")))
+        .unwrap_or_else(|| std::path::PathBuf::from("Music"))
+        .join("YT Music")
+}
+
+/// `~/x` and `~` as the home directory, since `dir` is hand-written.
+fn expand_home(path: &str) -> std::path::PathBuf {
+    let home = dirs::home_dir();
+    match (path.strip_prefix('~'), home) {
+        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
+            home.join(rest.trim_start_matches(['/', '\\']))
+        }
+        _ => std::path::PathBuf::from(path),
+    }
 }
 
 /// What the engine does to the signal between the decoder and the sound card.
@@ -152,6 +195,13 @@ pub struct Audio {
     /// +1.8, so the inter-sample peaks the sample-domain limiter cannot see
     /// still land under the line. Deeper trades loudness for margin.
     pub headroom_db: f64,
+    /// Stream Premium's 256 kbps formats when signed in and the token
+    /// provider is installed.
+    pub premium: bool,
+    /// Bring each song to [`Audio::loudness_target`] by gain alone.
+    pub normalize: bool,
+    /// In LUFS. Songs louder than this are turned down to it; none are turned up.
+    pub loudness_target: f64,
 }
 
 impl Default for Audio {
@@ -159,6 +209,9 @@ impl Default for Audio {
         Self {
             limiter: true,
             headroom_db: -1.0,
+            premium: true,
+            normalize: true,
+            loudness_target: -14.0,
         }
     }
 }
@@ -170,6 +223,18 @@ impl Audio {
     #[must_use]
     pub fn limit_amplitude(&self) -> Option<f64> {
         self.limiter.then(|| 10.0_f64.powf(self.headroom_db / 20.0))
+    }
+
+    /// The gain for a song measured at `lufs`, in dB: down to the target and
+    /// never up, since a boost would push a song's peaks into the limiter and
+    /// YouTube gives no peak figure to say how far one could safely go.
+    /// `None` when there is nothing to do.
+    #[must_use]
+    pub fn gain_db(&self, lufs: Option<f64>) -> Option<f64> {
+        let lufs = lufs.filter(|l| l.is_finite())?;
+        let gain = self.loudness_target - lufs;
+        // A tenth of a dB is below what anyone can hear, and not worth a filter.
+        (self.normalize && gain < -0.1).then_some(gain)
     }
 }
 
@@ -263,11 +328,7 @@ impl Lyrics {
     /// names. `None` when unset or blank.
     #[must_use]
     pub fn ai_key(&self) -> Option<String> {
-        let name = self.ai_key_env.trim();
-        if name.is_empty() {
-            return None;
-        }
-        std::env::var(name).ok().filter(|k| !k.trim().is_empty())
+        key_in_env(&self.ai_key_env)
     }
 
     /// Whether the AI backend is usable: asked for, a model named, and its key
@@ -325,38 +386,44 @@ fn field<T: serde::de::DeserializeOwned>(
 /// `translate-to` parses perfectly well and simply does nothing, leaving the
 /// user looking at a setting that appears not to work.
 fn unknown(table: &toml::Table) -> Vec<String> {
+    let known = Settings::default().entries();
     let mut out = Vec::new();
     for (name, value) in table {
-        let Some((_, keys)) = KNOWN.iter().find(|(known, _)| known == name) else {
-            out.push(name.clone());
-            continue;
-        };
-        let Some(section) = value.as_table() else {
+        let section = value
+            .as_table()
+            .filter(|_| known.iter().any(|(s, _, _)| s == name));
+        let Some(section) = section else {
             out.push(name.clone());
             continue;
         };
         out.extend(
             section
                 .keys()
-                .filter(|key| !keys.contains(&key.as_str()))
+                .filter(|key| !known.iter().any(|(s, k, _)| s == name && k == key))
                 .map(|key| format!("{name}.{key}")),
         );
     }
     out
 }
 
+/// `config.toml`'s text, `None` when there is no file yet.
+fn read_raw() -> Result<Option<String>, String> {
+    let path = config_toml_path();
+    match std::fs::read_to_string(&path) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("can't read {} ({e})", path.display())),
+    }
+}
+
 impl Config {
     /// Reads `config.toml`, falling back to defaults on any problem.
     pub fn load() -> Self {
-        let path = config_toml_path();
-        let raw = match std::fs::read_to_string(&path) {
-            Ok(raw) => raw,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+        let raw = match read_raw() {
+            Ok(Some(raw)) => raw,
+            Ok(None) => return Self::default(),
             Err(e) => {
-                log::warn!(
-                    "config: {} is unreadable ({e}) — using defaults",
-                    path.display()
-                );
+                log::warn!("config: {e} — using defaults");
                 return Self::default();
             }
         };
@@ -372,47 +439,14 @@ impl Config {
                 Self::from_table(&table).validated()
             }
             Err(e) => {
-                log::warn!(
-                    "config: {} is not valid TOML ({e}) — using defaults",
-                    path.display()
-                );
+                log::warn!("config: config.toml is not valid TOML ({e}) — using defaults");
                 Self::default()
             }
         }
     }
 
-    /// Reads each setting on its own, so one unusable value doesn't discard the
-    /// rest of the file.
     fn from_table(table: &toml::Table) -> Self {
-        let lyrics = table.get("lyrics").and_then(toml::Value::as_table);
-        let ui = table.get("ui").and_then(toml::Value::as_table);
-        let auth = table.get("auth").and_then(toml::Value::as_table);
-        let audio = table.get("audio").and_then(toml::Value::as_table);
-        let d = Self::default();
-        Self {
-            lyrics: Lyrics {
-                offset: field(lyrics, "offset", Seconds(d.lyrics.offset)).0,
-                translate_to: field(lyrics, "translate-to", d.lyrics.translate_to),
-                ai_translation: field(lyrics, "ai-translation", d.lyrics.ai_translation),
-                ai_model: field(lyrics, "ai-model", d.lyrics.ai_model),
-                ai_key_env: field(lyrics, "ai-key-env", d.lyrics.ai_key_env),
-            },
-            ui: Ui {
-                covers: field(ui, "covers", d.ui.covers),
-            },
-            auth: Auth {
-                auto_reauth: field(auth, "auto-reauth", d.auth.auto_reauth),
-                cookie_browser: field(auth, "cookie-browser", d.auth.cookie_browser),
-            },
-            audio: Audio {
-                limiter: field(audio, "limiter", d.audio.limiter),
-                // Through `Seconds` for the same reason `lyrics.offset` is:
-                // `headroom-db = -1` is the spelling a person writes, and
-                // serde would reject the integer and take the whole file
-                // down to defaults over the missing `.0`.
-                headroom_db: field(audio, "headroom-db", Seconds(d.audio.headroom_db)).0,
-            },
-        }
+        Settings::from_table(table).config()
     }
 
     /// Replaces out-of-range values with usable ones, saying so in the log.
@@ -461,6 +495,19 @@ impl Config {
             fixed = MIN_HEADROOM_DB;
         }
         self.audio.headroom_db = fixed;
+
+        let (lo, hi) = LOUDNESS_TARGET_RANGE;
+        let target = self.audio.loudness_target;
+        if !target.is_finite() {
+            log::warn!("config: audio.loudness-target is not a number — using the default");
+            self.audio.loudness_target = Self::default().audio.loudness_target;
+        } else if !(lo..=hi).contains(&target) {
+            let clamped = target.clamp(lo, hi);
+            log::warn!(
+                "config: audio.loudness-target {target} is out of range — clamping to {clamped}"
+            );
+            self.audio.loudness_target = clamped;
+        }
 
         if self.audio.limiter {
             log::info!(
@@ -542,6 +589,216 @@ impl Config {
     }
 }
 
+/// `config.toml` as written: what a settings page shows and edits.
+///
+/// Not validated, unlike [`Config`] — a page has to show what the user chose
+/// (an AI flag that is on with no key behind it), not what the app made of it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Settings {
+    pub lyrics_offset: f64,
+    pub translate_to: String,
+    pub ai_translation: bool,
+    pub ai_model: String,
+    pub ai_key_env: String,
+    pub covers: bool,
+    pub auto_reauth: bool,
+    pub cookie_browser: String,
+    pub limiter: bool,
+    pub headroom_db: f64,
+    pub premium_streaming: bool,
+    pub normalize: bool,
+    pub loudness_target: f64,
+    /// Blank is the default folder.
+    pub download_dir: String,
+    pub premium: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        let d = Config::default();
+        Self {
+            lyrics_offset: d.lyrics.offset,
+            translate_to: d.lyrics.translate_to,
+            ai_translation: d.lyrics.ai_translation,
+            ai_model: d.lyrics.ai_model,
+            ai_key_env: d.lyrics.ai_key_env,
+            covers: d.ui.covers,
+            auto_reauth: d.auth.auto_reauth,
+            cookie_browser: d.auth.cookie_browser,
+            limiter: d.audio.limiter,
+            headroom_db: d.audio.headroom_db,
+            premium_streaming: d.audio.premium,
+            normalize: d.audio.normalize,
+            loudness_target: d.audio.loudness_target,
+            download_dir: String::new(),
+            premium: d.download.premium,
+        }
+    }
+}
+
+impl Settings {
+    /// The file as it stands. An error only for a file that exists and can't be
+    /// read as TOML, since writing over one would lose whatever the user meant.
+    pub fn read() -> Result<Self, String> {
+        read_raw()?.map_or_else(|| Ok(Self::default()), |raw| Self::parse(&raw))
+    }
+
+    fn parse(raw: &str) -> Result<Self, String> {
+        raw.parse::<toml::Table>()
+            .map(|table| Self::from_table(&table))
+            .map_err(|e| format!("config.toml is not valid TOML ({e})"))
+    }
+
+    /// Each setting on its own, so one unusable value doesn't discard the rest of the file.
+    fn from_table(table: &toml::Table) -> Self {
+        let section = |name: &str| table.get(name).and_then(toml::Value::as_table);
+        let (lyrics, ui, auth) = (section("lyrics"), section("ui"), section("auth"));
+        let (audio, download) = (section("audio"), section("download"));
+        let d = Self::default();
+        Self {
+            lyrics_offset: field(lyrics, "offset", Seconds(d.lyrics_offset)).0,
+            translate_to: field(lyrics, "translate-to", d.translate_to),
+            ai_translation: field(lyrics, "ai-translation", d.ai_translation),
+            ai_model: field(lyrics, "ai-model", d.ai_model),
+            ai_key_env: field(lyrics, "ai-key-env", d.ai_key_env),
+            covers: field(ui, "covers", d.covers),
+            auto_reauth: field(auth, "auto-reauth", d.auto_reauth),
+            cookie_browser: field(auth, "cookie-browser", d.cookie_browser),
+            limiter: field(audio, "limiter", d.limiter),
+            // Through `Seconds` for the same reason `lyrics.offset` is:
+            // `headroom-db = -1` is the spelling a person writes, and serde
+            // would reject the integer over the missing `.0`.
+            headroom_db: field(audio, "headroom-db", Seconds(d.headroom_db)).0,
+            premium_streaming: field(audio, "premium", d.premium_streaming),
+            normalize: field(audio, "normalize", d.normalize),
+            loudness_target: field(audio, "loudness-target", Seconds(d.loudness_target)).0,
+            download_dir: field(download, "dir", d.download_dir),
+            premium: field(download, "premium", d.premium),
+        }
+    }
+
+    /// What the app runs on, before [`Config::validated`].
+    fn config(self) -> Config {
+        let dir = self.download_dir.trim();
+        Config {
+            lyrics: Lyrics {
+                offset: self.lyrics_offset,
+                translate_to: self.translate_to,
+                ai_translation: self.ai_translation,
+                ai_model: self.ai_model,
+                ai_key_env: self.ai_key_env,
+            },
+            ui: Ui {
+                covers: self.covers,
+            },
+            auth: Auth {
+                auto_reauth: self.auto_reauth,
+                cookie_browser: self.cookie_browser,
+            },
+            audio: Audio {
+                limiter: self.limiter,
+                headroom_db: self.headroom_db,
+                premium: self.premium_streaming,
+                normalize: self.normalize,
+                loudness_target: self.loudness_target,
+            },
+            download: Download {
+                dir: if dir.is_empty() {
+                    default_download_dir()
+                } else {
+                    expand_home(dir)
+                },
+                premium: self.premium,
+            },
+        }
+    }
+
+    /// Writes the settings that differ from the file, leaving the rest of it —
+    /// comments, order, keys at their defaults — as the user left it.
+    pub fn write(&self) -> Result<(), String> {
+        let path = config_toml_path();
+        let raw = read_raw()?.unwrap_or_else(|| TEMPLATE.to_string());
+        let Some(updated) = self.edit(&raw)? else {
+            return Ok(());
+        };
+        crate::session::write_private(&path, &updated)
+            .map_err(|e| format!("can't write {} ({e})", path.display()))?;
+        log::info!("config: settings saved to {}", path.display());
+        Ok(())
+    }
+
+    /// Every setting with the section and key it is written under: the one list
+    /// `edit` writes from and [`unknown`] checks the file against.
+    fn entries(&self) -> [(&'static str, &'static str, toml_edit::Value); 15] {
+        [
+            ("lyrics", "offset", self.lyrics_offset.into()),
+            ("lyrics", "translate-to", self.translate_to.as_str().into()),
+            ("lyrics", "ai-translation", self.ai_translation.into()),
+            ("lyrics", "ai-model", self.ai_model.as_str().into()),
+            ("lyrics", "ai-key-env", self.ai_key_env.as_str().into()),
+            ("ui", "covers", self.covers.into()),
+            ("auth", "auto-reauth", self.auto_reauth.into()),
+            (
+                "auth",
+                "cookie-browser",
+                self.cookie_browser.as_str().into(),
+            ),
+            ("audio", "limiter", self.limiter.into()),
+            ("audio", "headroom-db", self.headroom_db.into()),
+            ("audio", "premium", self.premium_streaming.into()),
+            ("audio", "normalize", self.normalize.into()),
+            ("audio", "loudness-target", self.loudness_target.into()),
+            ("download", "dir", self.download_dir.as_str().into()),
+            ("download", "premium", self.premium.into()),
+        ]
+    }
+
+    /// `raw` with this applied, or `None` when nothing differs.
+    fn edit(&self, raw: &str) -> Result<Option<String>, String> {
+        let was = Self::parse(raw)?;
+        if *self == was {
+            return Ok(None);
+        }
+        let mut doc = raw
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|e| format!("config.toml is not valid TOML ({e})"))?;
+        for ((section, key, value), (_, _, old)) in self.entries().into_iter().zip(was.entries()) {
+            // As TOML text: a float is either the one in the file or a new one.
+            if value.to_string() != old.to_string() {
+                put(&mut doc, section, key, value);
+            }
+        }
+        Ok(Some(doc.to_string()))
+    }
+}
+
+/// Sets `[section] key`, keeping the comment that sat beside the old value.
+fn put(doc: &mut toml_edit::DocumentMut, section: &str, key: &str, mut value: toml_edit::Value) {
+    if !doc.get(section).is_some_and(toml_edit::Item::is_table_like) {
+        doc.insert(section, toml_edit::table());
+    }
+    let Some(table) = doc
+        .get_mut(section)
+        .and_then(toml_edit::Item::as_table_like_mut)
+    else {
+        return;
+    };
+    // Assigned in place: `insert` would replace the key too, and a comment above it with it.
+    match table.get_mut(key) {
+        Some(slot) => {
+            if let Some(old) = slot.as_value() {
+                *value.decor_mut() = old.decor().clone();
+            }
+            *slot = toml_edit::Item::Value(value);
+        }
+        None => {
+            table.insert(key, toml_edit::Item::Value(value));
+        }
+    }
+}
+
 /// Records the browser yt-dlp just extracted cookies from, so the next expiry
 /// can be handled without asking.
 ///
@@ -551,51 +808,24 @@ impl Config {
 /// warning rather than an error when the file can't be parsed: failing to
 /// record a preference must not fail the authentication that just worked.
 pub fn remember_cookie_browser(browser: &str) {
-    let path = config_toml_path();
-    let raw = match std::fs::read_to_string(&path) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => TEMPLATE.to_string(),
-        Err(e) => {
-            log::warn!(
-                "config: can't read {} to record the browser ({e})",
-                path.display()
-            );
-            return;
-        }
-    };
-
-    let mut doc = match raw.parse::<toml_edit::DocumentMut>() {
-        Ok(doc) => doc,
-        Err(e) => {
-            log::warn!(
-                "config: {} is not valid TOML ({e}) — leaving it alone",
-                path.display()
-            );
-            return;
-        }
-    };
-
-    if doc
-        .get("auth")
-        .and_then(|a| a.get("cookie-browser"))
-        .and_then(|b| b.as_str())
-        == Some(browser)
-    {
-        return;
-    }
-
-    if !doc.get("auth").is_some_and(|a| a.is_table()) {
-        doc["auth"] = toml_edit::Item::Table(toml_edit::Table::new());
-    }
-    doc["auth"]["cookie-browser"] = toml_edit::value(browser);
-
-    // Atomically, like every other file the app writes: this one is the
-    // *user's*, comments and all, and a truncated config.toml would cost them
-    // both their settings and the browser this call exists to record.
-    match crate::session::write_private(&path, &doc.to_string()) {
+    let saved = Settings::read().and_then(|mut settings| {
+        settings.cookie_browser = browser.to_string();
+        settings.write()
+    });
+    match saved {
         Ok(()) => log::info!("config: remembered cookie-browser = {browser:?}"),
-        Err(e) => log::warn!("config: can't write {} ({e})", path.display()),
+        Err(e) => log::warn!("config: can't record the browser ({e})"),
     }
+}
+
+/// The key the variable `name` holds, if it is set and not blank, in *this* process's environment.
+#[must_use]
+pub fn key_in_env(name: &str) -> Option<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    std::env::var(name).ok().filter(|k| !k.trim().is_empty())
 }
 
 impl Lyrics {
@@ -628,6 +858,117 @@ mod tests {
     fn parse(src: &str) -> Config {
         let table = src.parse::<toml::Table>().expect("valid toml");
         Config::from_table(&table).validated()
+    }
+
+    // ── settings page ─────────────────────────────────────────────────────
+
+    #[test]
+    fn the_template_reads_as_the_defaults() {
+        assert_eq!(Settings::parse(TEMPLATE), Ok(Settings::default()));
+    }
+
+    #[test]
+    fn saving_unchanged_settings_writes_nothing() {
+        let raw = "[lyrics]\noffset = 0.5\n";
+        let settings = Settings::parse(raw).expect("valid");
+        assert_eq!(settings.edit(raw), Ok(None));
+    }
+
+    #[test]
+    fn saving_changes_only_what_changed_and_keeps_the_comments() {
+        let raw = "\
+# my settings
+[lyrics]
+offset = 0.5 # my headphones lag
+translate-to = \"zh\"
+
+[audio]
+# keep it safe
+limiter = true
+";
+        let mut settings = Settings::parse(raw).expect("valid");
+        settings.lyrics_offset = -0.25;
+        settings.limiter = false;
+        let out = settings.edit(raw).expect("valid").expect("changed");
+        assert_eq!(
+            out,
+            "\
+# my settings
+[lyrics]
+offset = -0.25 # my headphones lag
+translate-to = \"zh\"
+
+[audio]
+# keep it safe
+limiter = false
+"
+        );
+        assert_eq!(Settings::parse(&out), Ok(settings));
+    }
+
+    #[test]
+    fn saving_a_setting_with_no_section_adds_one() {
+        let settings = Settings {
+            download_dir: "~/Songs".to_string(),
+            ..Settings::default()
+        };
+        let out = settings.edit("").expect("valid").expect("changed");
+        assert_eq!(Settings::parse(&out), Ok(settings));
+        assert!(out.contains("[download]"), "{out}");
+    }
+
+    #[test]
+    fn a_file_that_is_not_toml_is_not_written_over() {
+        assert!(Settings::default().edit("[lyrics\noffset = ").is_err());
+    }
+
+    #[test]
+    fn settings_read_as_the_app_reads_them() {
+        let raw = "[download]\ndir = \"  \"\npremium = false\n[audio]\nheadroom-db = -3\n";
+        let settings = Settings::parse(raw).expect("valid");
+        assert_eq!(settings.headroom_db, -3.0);
+        let config = settings.config();
+        assert_eq!(
+            config.download.dir,
+            default_download_dir(),
+            "blank is the default folder"
+        );
+        assert!(!config.download.premium);
+    }
+
+    #[test]
+    fn loud_songs_come_down_to_the_target_and_quiet_ones_are_left_alone() {
+        let audio = Audio::default();
+        assert_eq!(audio.gain_db(Some(-7.0)), Some(-7.0));
+        assert_eq!(audio.gain_db(Some(-16.4)), None, "never turned up");
+        assert_eq!(audio.gain_db(Some(-14.05)), None, "too small to hear");
+        assert_eq!(audio.gain_db(None), None);
+        assert_eq!(audio.gain_db(Some(f64::NAN)), None);
+        let off = Audio {
+            normalize: false,
+            ..Audio::default()
+        };
+        assert_eq!(off.gain_db(Some(-7.0)), None);
+    }
+
+    #[test]
+    fn a_loudness_target_out_of_range_is_clamped() {
+        assert_eq!(
+            parse("[audio]\nloudness-target = -60")
+                .audio
+                .loudness_target,
+            -24.0
+        );
+        assert_eq!(
+            parse("[audio]\nloudness-target = 0").audio.loudness_target,
+            -6.0
+        );
+        assert_eq!(
+            parse("[audio]\nloudness-target = -11")
+                .audio
+                .loudness_target,
+            -11.0
+        );
     }
 
     // ── ai translation ────────────────────────────────────────────────────
@@ -1143,5 +1484,36 @@ auto-reauth = true
         assert_eq!(c.lyrics.ai_key_env, "YTM_SPACED_KEY");
         assert_eq!(c.lyrics.translate_to, "zh");
         assert!(c.lyrics.ai_available());
+    }
+
+    // ── download ──────────────────────────────────────────────────────────
+
+    #[test]
+    fn downloads_default_to_a_folder_in_the_music_directory() {
+        let c = parse("");
+        assert_eq!(c.download.dir.file_name().unwrap(), "YT Music");
+        assert!(c.download.premium);
+    }
+
+    #[test]
+    fn a_download_dir_starting_with_a_tilde_is_under_home() {
+        let home = dirs::home_dir().unwrap();
+        let c = parse("[download]\ndir = \"~/Songs/ytm\"\n");
+        assert_eq!(c.download.dir, home.join("Songs/ytm"));
+        let c = parse("[download]\ndir = \"/srv/music\"\n");
+        assert_eq!(c.download.dir, std::path::PathBuf::from("/srv/music"));
+        // Blank is the default, not the current directory.
+        assert_eq!(
+            parse("[download]\ndir = \"  \"\n").download.dir,
+            parse("").download.dir
+        );
+    }
+
+    #[test]
+    fn download_keys_are_known() {
+        let table = "[download]\ndir = \"x\"\npremium = false\n"
+            .parse::<toml::Table>()
+            .unwrap();
+        assert_eq!(unknown(&table), Vec::<String>::new());
     }
 }

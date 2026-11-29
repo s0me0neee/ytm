@@ -134,6 +134,12 @@ pub fn translations_path() -> PathBuf {
 pub fn history_path() -> PathBuf {
     app_config_dir().join("history.json")
 }
+pub fn downloads_path() -> PathBuf {
+    app_config_dir().join("downloads.json")
+}
+pub fn library_path() -> PathBuf {
+    app_config_dir().join("library.json")
+}
 pub fn config_toml_path() -> PathBuf {
     app_config_dir().join("config.toml")
 }
@@ -203,7 +209,7 @@ impl Browser {
 
     /// Lowercase form used as the on-disk format of the `.yt-tui-browser`
     /// marker file and `config.toml`'s `auth.cookie-browser` value.
-    fn as_config_str(self) -> &'static str {
+    pub const fn as_config_str(self) -> &'static str {
         match self {
             Self::Chrome => "chrome",
             Self::Firefox => "firefox",
@@ -410,7 +416,10 @@ impl Session {
     fn apply_refreshed_cookie(&self, cookie_header: &str) -> Result<()> {
         let json_str = std::fs::read_to_string(&self.browser_json)?;
         let mut json: serde_json::Value = serde_json::from_str(&json_str)?;
-        json["cookie"] = serde_json::Value::String(cookie_header.to_string());
+        // `json["cookie"] =` panics on anything but an object, and this file is on disk.
+        json.as_object_mut()
+            .ok_or_else(|| Error::Other("browser.json is not a JSON object".into()))?
+            .insert("cookie".into(), cookie_header.into());
         write_private(&self.browser_json, &serde_json::to_string_pretty(&json)?)?;
         Ok(())
     }
@@ -566,11 +575,8 @@ fn parse_curl(text: &str) -> Result<HashMap<String, String>> {
     let mut headers = HashMap::new();
 
     for value in extract_single_quoted(text, "-H") {
-        if let Some(colon) = value.find(": ") {
-            headers.insert(
-                value[..colon].to_lowercase(),
-                value[colon + 2..].to_string(),
-            );
+        if let Some((name, val)) = value.split_once(": ") {
+            headers.insert(name.to_lowercase(), val.to_string());
         }
     }
 
@@ -597,14 +603,12 @@ fn extract_single_quoted(text: &str, flag: &str) -> Vec<String> {
     let needle = format!("{flag} '");
     let mut results = Vec::new();
     let mut rest = text;
-    while let Some(i) = rest.find(&needle) {
-        rest = &rest[i + needle.len()..];
-        if let Some(j) = rest.find('\'') {
-            results.push(rest[..j].to_string());
-            rest = &rest[j + 1..];
-        } else {
+    while let Some((_, after)) = rest.split_once(needle.as_str()) {
+        let Some((quoted, tail)) = after.split_once('\'') else {
             break;
-        }
+        };
+        results.push(quoted.to_string());
+        rest = tail;
     }
     results
 }

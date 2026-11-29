@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use ytm_core::library::LibraryFetcher;
 use ytm_core::persistence::{History, LyricsOverrides, QueueState, Translations};
@@ -30,9 +30,9 @@ pub struct AppState {
     /// asked for again -- `LibraryFetcher::fetch` is the only way to do that,
     /// and dropping the fetcher (as this used to) makes retry impossible.
     pub fetcher: Arc<Mutex<Option<LibraryFetcher>>>,
-    /// `config.toml`, read once at startup exactly as the TUI reads it, so the
-    /// two frontends honour the same hand-edited settings.
-    pub config: Arc<Config>,
+    /// `config.toml`, read at startup exactly as the TUI reads it, and replaced
+    /// whole when the settings page saves. Read through [`AppState::config`].
+    pub config: Arc<RwLock<Arc<Config>>>,
     /// Manual lyric choices, keyed by video id. Mirrored to `lyrics.json` on
     /// every change so a choice survives a restart.
     pub lyrics_overrides: Arc<Mutex<LyricsOverrides>>,
@@ -78,6 +78,28 @@ pub struct AppState {
     /// first disables the button. Two concurrent bootstraps would each spawn
     /// their own library fetch and race to overwrite `library`/`client`.
     pub bootstrapping: Arc<AtomicBool>,
+    /// Downloads, their progress, and whether this session is offline.
+    pub downloads: Arc<crate::downloads::DownloadState>,
+}
+
+impl AppState {
+    /// The settings as they stand; a snapshot, so a save mid-use changes nothing under the caller.
+    #[must_use]
+    pub fn config(&self) -> Arc<Config> {
+        Arc::clone(
+            &self
+                .config
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    pub fn set_config(&self, config: Config) {
+        *self
+            .config
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(config);
+    }
 }
 
 // Network-bound command bodies: a sync command blocks the main thread, and with it all input.

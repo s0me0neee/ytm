@@ -114,21 +114,15 @@ fn find_at_boundary(hay: &str, needle: &str) -> Option<usize> {
         .next()
         .is_some_and(|c| c.is_ascii_alphanumeric());
 
-    let mut from = 0;
-    while let Some(rel) = hay[from..].find(needle) {
-        let at = from + rel;
+    hay.match_indices(needle).map(|(at, _)| at).find(|&at| {
         // ASCII letters/digits before the marker mean we're mid-word. CJK is
         // allowed, since Japanese titles run the marker straight on.
-        let mid_word = hay[..at]
-            .chars()
-            .next_back()
+        let mid_word = hay
+            .get(..at)
+            .and_then(|before| before.chars().next_back())
             .is_some_and(|c| c.is_ascii_alphanumeric());
-        if !check_prev || !mid_word {
-            return Some(at);
-        }
-        from = at + needle.len();
-    }
-    None
+        !check_prev || !mid_word
+    })
 }
 
 /// Whether `haystack` mentions `word`, using the same ASCII-boundary /
@@ -169,32 +163,35 @@ fn strip_bracketed(title: &str, keywords: &[&str]) -> String {
             '「' => '」',
             _ => '』',
         };
-        let Some(close_rel) = rest[open..].find(close_char) else {
+        let Some((before, (inner, after))) =
+            rest.split_at_checked(open).and_then(|(before, from)| {
+                let pair = from.strip_prefix(open_char)?.split_once(close_char)?;
+                Some((before, pair))
+            })
+        else {
             break; // Unbalanced — leave the remainder alone.
         };
-        let close = open + close_rel;
-        let inner = rest[open + open_char.len_utf8()..close].to_lowercase();
+        let lower = inner.to_lowercase();
 
         let matches = keywords.iter().any(|w| {
             if w.is_ascii() {
                 // Token match, so "hd" doesn't fire inside "shd".
-                inner
+                lower
                     .split(|c: char| !c.is_alphanumeric() && c != '.' && c != '/')
                     .any(|token| token == *w)
             } else {
                 // CJK has no word boundaries to split on.
-                inner.contains(w)
+                lower.contains(w)
             }
         });
 
-        let after_close = close + close_char.len_utf8();
-        out.push_str(&rest[..open]);
+        out.push_str(before);
         if !matches {
-            // `..=close` would slice mid-character: `】` and `」` are 3 bytes,
-            // so the inclusive range ends inside the closing bracket.
-            out.push_str(&rest[open..after_close]);
+            out.push(open_char);
+            out.push_str(inner);
+            out.push(close_char);
         }
-        rest = &rest[after_close..];
+        rest = after;
     }
     out.push_str(rest);
 
@@ -220,9 +217,8 @@ const FIELD_SEPARATORS: &[&str] = &[" - ", " – ", " — ", " / ", "／", " ・
 fn split_field(s: &str) -> Option<(&str, &str)> {
     FIELD_SEPARATORS
         .iter()
-        .filter_map(|sep| s.find(sep).map(|at| (at, sep)))
-        .min_by_key(|&(at, _)| at)
-        .map(|(at, sep)| (&s[..at], &s[at + sep.len()..]))
+        .filter_map(|sep| s.split_once(sep))
+        .min_by_key(|(before, _)| before.len())
 }
 
 /// Reduces a title to just the song's name, discarding cover credits.
@@ -463,6 +459,166 @@ pub struct TrackLyrics {
     pub kind: LyricsKind,
 }
 
+/// A record as a downloaded song's `.lrc` keeps it, so its lyrics show with no
+/// network — see [`Self::to_lrc`] and [`Self::from_lrc`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredLyrics {
+    pub id: u64,
+    pub track_name: String,
+    pub artist_name: String,
+    pub album_name: String,
+    pub duration: Option<f64>,
+    pub synced: Vec<(f64, String)>,
+    pub plain: Vec<String>,
+    pub instrumental: bool,
+}
+
+impl From<&TrackLyrics> for StoredLyrics {
+    fn from(l: &TrackLyrics) -> Self {
+        let (synced, plain, instrumental) = match &l.kind {
+            LyricsKind::Synced(lines) => (
+                lines.iter().map(|x| (x.at, x.text.clone())).collect(),
+                Vec::new(),
+                false,
+            ),
+            LyricsKind::Plain(lines) => (Vec::new(), lines.clone(), false),
+            LyricsKind::Instrumental => (Vec::new(), Vec::new(), true),
+        };
+        Self {
+            id: l.id,
+            track_name: l.track_name.clone(),
+            artist_name: l.artist_name.clone(),
+            album_name: l.album_name.clone(),
+            duration: l.duration,
+            synced,
+            plain,
+            instrumental,
+        }
+    }
+}
+
+impl StoredLyrics {
+    #[must_use]
+    pub fn to_track_lyrics(&self) -> TrackLyrics {
+        let kind = if self.instrumental {
+            LyricsKind::Instrumental
+        } else if self.synced.is_empty() {
+            LyricsKind::Plain(self.plain.clone())
+        } else {
+            LyricsKind::Synced(
+                self.synced
+                    .iter()
+                    .map(|(at, text)| LyricLine {
+                        at: *at,
+                        text: text.clone(),
+                    })
+                    .collect(),
+            )
+        };
+        TrackLyrics {
+            id: self.id,
+            track_name: self.track_name.clone(),
+            artist_name: self.artist_name.clone(),
+            album_name: self.album_name.clone(),
+            duration: self.duration,
+            timing_mismatch: false,
+            relevance: 0,
+            kind,
+        }
+    }
+
+    /// The lyrics as an `.lrc` file: what the app reads offline, and what
+    /// other players read too.
+    ///
+    /// The standard header, plus two tags other players ignore: `lrclib` is the
+    /// record's id — what `translations.json` is keyed by, so a bought AI
+    /// translation still finds these words offline — and `instrumental`, so an
+    /// instrumental reads back as one rather than as missing. Plain lyrics
+    /// are written untimed, which [`Self::from_lrc`] reads back as plain.
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // clamped ≥ 0; `as` saturates
+    pub fn to_lrc(&self) -> String {
+        let mut out = format!(
+            "[ti:{}]\n[ar:{}]\n[al:{}]\n[lrclib:{}]\n",
+            self.track_name, self.artist_name, self.album_name, self.id
+        );
+        if let Some(d) = self.duration {
+            let secs = d.max(0.0).round() as u64;
+            out.push_str(&format!("[length:{}:{:02}]\n", secs / 60, secs % 60));
+        }
+        if self.instrumental {
+            out.push_str("[instrumental:yes]\n");
+        } else if self.synced.is_empty() {
+            for line in &self.plain {
+                out.push_str(line);
+                out.push('\n');
+            }
+        } else {
+            for (at, text) in &self.synced {
+                out.push_str(&format!("[{}]{text}\n", lrc_stamp(*at)));
+            }
+        }
+        out
+    }
+
+    /// Reads what [`Self::to_lrc`] wrote. `None` for a file that isn't one —
+    /// no `lrclib` id, which every file the app writes carries.
+    #[must_use]
+    pub fn from_lrc(text: &str) -> Option<Self> {
+        let mut tags = std::collections::HashMap::new();
+        let mut body = Vec::new();
+        for line in text.lines().map(|l| l.trim_end_matches('\r')) {
+            // A header tag: `[name:value]` with a word for a name, not a timestamp.
+            if let Some(inner) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']'))
+                && let Some((name, value)) = inner.split_once(':')
+                && !name.is_empty()
+                && name.chars().all(|c| c.is_ascii_alphabetic())
+            {
+                tags.insert(name.to_string(), value.trim().to_string());
+            } else {
+                body.push(line.to_string());
+            }
+        }
+        let id = tags.get("lrclib")?.parse().ok()?;
+        let duration = tags.get("length").and_then(|l| {
+            let (m, s) = l.split_once(':')?;
+            Some(m.parse::<f64>().ok()? * 60.0 + s.parse::<f64>().ok()?)
+        });
+        let synced: Vec<(f64, String)> = parse_lrc(text)
+            .into_iter()
+            .map(|l| (l.at, l.text))
+            .collect();
+        let instrumental = tags.get("instrumental").is_some_and(|v| v == "yes");
+        let tag = |name: &str| tags.get(name).cloned().unwrap_or_default();
+        Some(Self {
+            id,
+            track_name: tag("ti"),
+            artist_name: tag("ar"),
+            album_name: tag("al"),
+            duration,
+            plain: if synced.is_empty() && !instrumental {
+                body
+            } else {
+                Vec::new()
+            },
+            synced,
+            instrumental,
+        })
+    }
+}
+
+/// `[mm:ss.xx]`'s inside, from seconds.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // clamped ≥ 0; `as` saturates
+fn lrc_stamp(at: f64) -> String {
+    let centis = (at.max(0.0) * 100.0).round() as u64;
+    format!(
+        "{:02}:{:02}.{:02}",
+        centis / 6000,
+        centis / 100 % 60,
+        centis % 100
+    )
+}
+
 impl TrackLyrics {
     /// How far this record's length is from `want`, in seconds. `None` when
     /// either side is unknown.
@@ -512,6 +668,7 @@ impl TrackLyrics {
     /// words agree but whose timings differ are a real choice, and which of
     /// them scrolls correctly is the whole reason the picker exists; only when
     /// both agree is there nothing left to choose between.
+    #[allow(clippy::cast_possible_truncation)] // only hashed; `as` saturates
     fn content_fingerprint(&self) -> u64 {
         let mut h = DefaultHasher::new();
         match &self.kind {
@@ -742,7 +899,7 @@ fn typical_line_count(items: &[TrackLyrics], want: Option<f64>) -> Option<usize>
         return None;
     }
     counts.sort_unstable();
-    Some(counts[counts.len() / 2])
+    counts.get(counts.len() / 2).copied()
 }
 
 /// Whether `c` holds markedly less of the song than its peers do.
@@ -766,24 +923,17 @@ fn credits_artist(record_lower: &str, artist: &str) -> bool {
     if artist.is_empty() {
         return false;
     }
-    let mut from = 0;
-    while let Some(rel) = record_lower[from..].find(artist) {
-        let at = from + rel;
-        let end = at + artist.len();
-        let before_ok = record_lower[..at]
-            .chars()
-            .next_back()
+    record_lower.match_indices(artist).any(|(at, _)| {
+        let before_ok = record_lower
+            .get(..at)
+            .and_then(|before| before.chars().next_back())
             .is_none_or(|c| !c.is_ascii_alphanumeric());
-        let after_ok = record_lower[end..]
-            .chars()
-            .next()
+        let after_ok = record_lower
+            .get(at + artist.len()..)
+            .and_then(|after| after.chars().next())
             .is_none_or(|c| !c.is_ascii_alphanumeric());
-        if before_ok && after_ok {
-            return true;
-        }
-        from = end;
-    }
-    false
+        before_ok && after_ok
+    })
 }
 
 /// Drops every record whose lyrics duplicate one already in the list.
@@ -1195,6 +1345,85 @@ pub fn spawn_choices(
 mod tests {
     use super::*;
 
+    // ── the .lrc a download keeps ────────────────────────────────────────────
+
+    fn record(kind: LyricsKind) -> TrackLyrics {
+        TrackLyrics {
+            id: 7_340_026,
+            track_name: "PLANET".into(),
+            artist_name: "ラムジ".into(),
+            album_name: "3ラムジ".into(),
+            duration: Some(244.0),
+            timing_mismatch: false,
+            relevance: 3,
+            kind,
+        }
+    }
+
+    fn round_trip(kind: LyricsKind) -> (String, StoredLyrics) {
+        let stored = StoredLyrics::from(&record(kind));
+        let lrc = stored.to_lrc();
+        let back = StoredLyrics::from_lrc(&lrc).expect("reads back");
+        assert_eq!(back, stored, "{lrc}");
+        (lrc, back)
+    }
+
+    #[test]
+    fn synced_lyrics_survive_an_lrc() {
+        let (lrc, back) = round_trip(LyricsKind::Synced(vec![
+            LyricLine {
+                at: 1.5,
+                text: "どうやって".into(),
+            },
+            LyricLine {
+                at: 61.25,
+                text: String::new(),
+            },
+            LyricLine {
+                at: 70.0,
+                text: "two".into(),
+            },
+        ]));
+        assert!(
+            lrc.starts_with(
+                "[ti:PLANET]\n[ar:ラムジ]\n[al:3ラムジ]\n[lrclib:7340026]\n[length:4:04]\n"
+            ),
+            "{lrc}"
+        );
+        assert!(
+            lrc.contains("[00:01.50]どうやって\n[01:01.25]\n[01:10.00]two\n"),
+            "{lrc}"
+        );
+        // The id is what a bought AI translation is keyed by.
+        assert_eq!(back.to_track_lyrics().id, 7_340_026);
+    }
+
+    #[test]
+    fn plain_lyrics_are_written_untimed_and_read_back_plain() {
+        let (lrc, back) = round_trip(LyricsKind::Plain(vec![
+            "one".into(),
+            String::new(),
+            "two".into(),
+        ]));
+        assert!(lrc.ends_with("one\n\ntwo\n"), "{lrc}");
+        assert!(!back.to_track_lyrics().is_synced());
+    }
+
+    #[test]
+    fn an_instrumental_reads_back_as_one_rather_than_as_missing() {
+        let (lrc, back) = round_trip(LyricsKind::Instrumental);
+        assert!(lrc.contains("[instrumental:yes]"), "{lrc}");
+        assert!(matches!(
+            back.to_track_lyrics().kind,
+            LyricsKind::Instrumental
+        ));
+    }
+
+    #[test]
+    fn an_lrc_the_app_did_not_write_is_not_taken_for_one() {
+        assert_eq!(StoredLyrics::from_lrc("[ti:x]\n[00:01.00]hello\n"), None);
+    }
+
     fn q(duration: Option<f64>) -> LyricsQuery {
         LyricsQuery {
             title: "Echo".into(),
@@ -1208,7 +1437,7 @@ mod tests {
         TrackLyrics {
             id,
             timing_mismatch: false,
-            relevance: id as usize,
+            relevance: usize::try_from(id).unwrap_or(usize::MAX),
             track_name: "Echo".into(),
             artist_name: "Crusher-P".into(),
             album_name: String::new(),
@@ -1763,7 +1992,7 @@ mod tests {
         assert!(out.is_err());
         assert_eq!(
             calls.get(),
-            MAX_RETRIES as i32 + 1,
+            MAX_RETRIES.cast_signed() + 1,
             "a server that stays down must not be hammered"
         );
     }

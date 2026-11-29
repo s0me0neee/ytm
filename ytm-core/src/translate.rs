@@ -102,6 +102,12 @@ pub fn normalise_language(code: &str) -> Option<&'static str> {
         .find(|known| known.eq_ignore_ascii_case(want))
 }
 
+/// Every code [`normalise_language`] accepts, for a settings page to offer.
+#[must_use]
+pub fn supported_languages() -> Vec<&'static str> {
+    rust_translate::supported_languages::get_languages()
+}
+
 /// English names for the codes [`normalise_language`] accepts.
 ///
 /// Only the AI path needs these, and it needs them badly: asked to translate
@@ -284,23 +290,28 @@ fn sentence_pieces(line: &str) -> Vec<&str> {
             end = next_at + next.len_utf8();
             chars.next();
         }
+        let (Some(head), Some(tail)) = (line.get(..at), line.get(end..)) else {
+            continue;
+        };
         // Nothing behind it — this is the end of the line, not a boundary in it.
-        if line[end..].trim().is_empty() {
+        if tail.trim().is_empty() {
             continue;
         }
         let decimal = c == '.'
             && end == at + 1
-            && line[..at].ends_with(|p: char| p.is_ascii_digit())
-            && line[end..].starts_with(|n: char| n.is_ascii_digit());
+            && head.ends_with(|p: char| p.is_ascii_digit())
+            && tail.starts_with(|n: char| n.is_ascii_digit());
         if decimal {
             continue;
         }
-        pieces.push(&line[start..end]);
-        start = end;
+        if let Some(piece) = line.get(start..end) {
+            pieces.push(piece);
+            start = end;
+        }
     }
 
-    if start < line.len() {
-        pieces.push(&line[start..]);
+    if let Some(rest) = line.get(start..).filter(|r| !r.is_empty()) {
+        pieces.push(rest);
     }
     if pieces.is_empty() {
         pieces.push(line);
@@ -454,12 +465,13 @@ async fn translate_distinct(lines: &[&str], to: &str) -> (Vec<Option<String>>, O
     };
 
     if batched {
-        let rest: Vec<Vec<String>> = chunks[1..].to_vec();
+        let rest = chunks.get(1..).unwrap_or_default();
         let mut at = first.len();
-        for (job, result) in chunks[1..].iter().zip(run_jobs(rest, to).await) {
+        for (job, result) in rest.iter().zip(run_jobs(rest.to_vec(), to).await) {
             match result {
                 Ok(Some(done)) => {
-                    for (slot, text) in out[at..at + job.len()].iter_mut().zip(done) {
+                    let slots = out.get_mut(at..at + job.len()).unwrap_or_default();
+                    for (slot, text) in slots.iter_mut().zip(done) {
                         *slot = Some(text);
                     }
                 }
@@ -488,10 +500,10 @@ async fn translate_distinct(lines: &[&str], to: &str) -> (Vec<Option<String>>, O
     }
 
     let results = run_jobs(jobs, to).await;
-    for (i, span) in spans.into_iter().enumerate() {
+    for (slot, span) in out.iter_mut().zip(spans) {
         let mut pieces = Vec::new();
         let mut whole = true;
-        for result in &results[span] {
+        for result in results.get(span).unwrap_or_default() {
             match result {
                 Ok(Some(done)) => pieces.push(done.join(" ")),
                 Ok(None) => whole = false,
@@ -504,7 +516,7 @@ async fn translate_distinct(lines: &[&str], to: &str) -> (Vec<Option<String>>, O
         // Half a translated line is worse than none: it reads as the whole
         // thought when it is only the start of one.
         if whole && !pieces.is_empty() {
-            out[i] = Some(join_pieces(&pieces));
+            *slot = Some(join_pieces(&pieces));
         }
     }
 
@@ -598,7 +610,7 @@ async fn translate_free(lines: &[String], to: &str) -> std::result::Result<Vec<S
         .iter()
         .map(|line| {
             seen.get(line.trim())
-                .and_then(|i| done[*i].clone())
+                .and_then(|i| done.get(*i).cloned().flatten())
                 .unwrap_or_default()
         })
         .collect())

@@ -1,6 +1,6 @@
 [package]
 name = "ytm-core"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2024"
 
 [dependencies]
@@ -47,6 +47,9 @@ thiserror = "2.0.20"
 log = "0.4.33"
 rand = "0.10.2"
 dirs = "6.0.0"
+tempfile = "3.27.0"
+sha2 = "0.10.9"
+which = "4.4.2"
 inquire = "0.9.4"
 # Same version as the `tui` binary's, so one hotpath is compiled rather than
 # two side by side.
@@ -62,6 +65,8 @@ rookie = "0.5.6"
 # which is the reason to take them from here rather than declare the extern by
 # hand.
 libc = "0.2.186"
+# TypeScript for the types the GUI receives; on only for `ytm-gui`'s binding export.
+ts-rs = { version = "12.0.1", optional = true }
 
 # MPRIS2 — the desktop's media-player protocol. This is what makes the
 # keyboard's media keys work and what lists the app as a player in GNOME/KDE.
@@ -152,6 +157,7 @@ pkg-config = "0.3.33"
 hotpath = ["hotpath/hotpath"]
 hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc"]
 hotpath-cpu = ["hotpath", "hotpath/hotpath-cpu"]
+ts = ["dep:ts-rs"]
 
 [lints]
 workspace = true

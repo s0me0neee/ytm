@@ -8,11 +8,22 @@ use ytm_core::radio::{self, Page};
 use crate::state::AppState;
 
 /// Replaces the queue with `(playlist, song)` and starts a station from it.
-pub fn start(app: &AppHandle, state: &AppState, playlist: usize, song: usize) -> Result<(), String> {
+pub fn start(
+    app: &AppHandle,
+    state: &AppState,
+    playlist: usize,
+    song: usize,
+) -> Result<(), String> {
+    if state.downloads.is_offline() {
+        return Err("Offline — radio needs a connection".to_string());
+    }
     let title = {
         let library = state.library.lock().map_err(|e| e.to_string())?;
         let track = library.track(playlist, song).ok_or("no such track")?;
-        let video_id = track.video_id.clone().ok_or("that track can't seed a radio")?;
+        let video_id = track
+            .video_id
+            .clone()
+            .ok_or("that track can't seed a radio")?;
         let title = track.title.clone().unwrap_or_default();
         state
             .player
@@ -20,11 +31,15 @@ pub fn start(app: &AppHandle, state: &AppState, playlist: usize, song: usize) ->
             .map_err(|e| e.to_string())?
             .play_seed(&library, playlist, song);
         drop(library);
-        *state.station.lock().map_err(|e| e.to_string())? = Some(radio::new_station(&video_id, &title));
+        *state.station.lock().map_err(|e| e.to_string())? =
+            Some(radio::new_station(&video_id, &title));
         title
     };
     crate::player::push(app, state);
-    let _ = app.emit("radio-notice", format!("Radio: finding songs like {title}…"));
+    let _ = app.emit(
+        "radio-notice",
+        format!("Radio: finding songs like {title}…"),
+    );
     refill(app, state);
     Ok(())
 }
@@ -48,15 +63,24 @@ pub fn refill(app: &AppHandle, state: &AppState) {
             .and_then(|t| t.video_id.clone());
         (playing, player.remaining())
     };
-    let Ok(mut slot) = state.station.lock() else { return };
+    let Ok(mut slot) = state.station.lock() else {
+        return;
+    };
     let Some(station) = slot.as_mut() else { return };
     if !radio::is_live(station, playing.as_deref()) {
-        log::info!("radio: {} is no longer playing, station dropped", station.seed);
+        log::info!(
+            "radio: {} is no longer playing, station dropped",
+            station.seed
+        );
         *slot = None;
         return;
     }
-    let Some(req) = radio::begin_refill(station, playing.as_deref(), remaining, std::time::Instant::now())
-    else {
+    let Some(req) = radio::begin_refill(
+        station,
+        playing.as_deref(),
+        remaining,
+        std::time::Instant::now(),
+    ) else {
         return;
     };
     drop(slot);
@@ -69,9 +93,12 @@ pub fn refill(app: &AppHandle, state: &AppState) {
     tauri::async_runtime::spawn_blocking(move || {
         let rt_handle = tauri::async_runtime::handle().inner().clone();
         let result = rt_handle
-            .block_on(radio::fetch(&yt, &req.seed, req.continuation.as_deref(), |id| {
-                req.skip.contains(id)
-            }))
+            .block_on(radio::fetch(
+                &yt,
+                &req.seed,
+                req.continuation.as_deref(),
+                |id| req.skip.contains(id),
+            ))
             .map_err(|e| e.to_string());
         land(&app, &state, &req.seed, result);
     });
@@ -84,7 +111,9 @@ fn land(app: &AppHandle, state: &AppState, seed: &str, result: Result<Page, Stri
         let (Ok(mut library), Ok(mut player)) = (state.library.lock(), state.player.lock()) else {
             return;
         };
-        let Ok(mut slot) = state.station.lock() else { return };
+        let Ok(mut slot) = state.station.lock() else {
+            return;
+        };
         let Some(station) = slot.as_mut().filter(|s| s.seed == seed) else {
             return;
         };

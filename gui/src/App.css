@@ -57,6 +57,13 @@
   /* What each side panel takes from the row, margins included: `m-3 w-60` and `m-3 ml-0 w-72`. */
   --nav-w: 16.5rem;
   --queue-w: 18.75rem;
+
+  /* Motion. Feedback arrives fast and leaves slowly: eased *in*, a highlight reads as lag behind the pointer. */
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --ease-panel: cubic-bezier(0.215, 0.61, 0.355, 1);
+  --hover-in: 70ms;
+  --hover-out: 220ms;
 }
 
 /* A fixed frame: only inner panels scroll, and WebKit must not rubber-band the whole window. */
@@ -126,6 +133,100 @@ body {
   }
 }
 
+@keyframes fade-out {
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes pop-out {
+  to {
+    opacity: 0;
+    scale: 0.97;
+  }
+}
+
+/* `translate`/`scale` rather than `transform`, so Tailwind's own translate utilities are never overridden. */
+@keyframes rise {
+  from {
+    opacity: 0;
+    translate: 0 10px;
+  }
+}
+
+@keyframes dialog-in {
+  from {
+    opacity: 0;
+    scale: 0.95;
+  }
+}
+
+@keyframes tip-in {
+  from {
+    opacity: 0;
+    translate: 0 var(--tip-from, 3px);
+  }
+}
+
+/* A control whose icon changes state: the new one turns in rather than snapping. */
+@keyframes icon-swap {
+  from {
+    opacity: 0;
+    scale: 0.4;
+    rotate: -40deg;
+  }
+}
+
+@keyframes heart-pop {
+  0% {
+    scale: 0.6;
+  }
+  45% {
+    scale: 1.35;
+  }
+  100% {
+    scale: 1;
+  }
+}
+
+@keyframes island-in {
+  from {
+    opacity: 0;
+    translate: 0 24px;
+    scale: 0.96;
+  }
+}
+
+/* Every control eases its hover and press; a component's own `transition` (lyric lines, the rail) wins over this. */
+@layer base {
+  button,
+  a,
+  label,
+  input,
+  [role="button"],
+  .track-row,
+  .search-option {
+    transition-property: color, background-color, border-color, opacity, box-shadow, scale, translate, filter;
+    transition-duration: var(--hover-out);
+    transition-timing-function: var(--ease-out);
+  }
+  :is(button, a, label, [role="button"], .track-row, .search-option):hover,
+  /* A row's or card's hidden controls appear with it, not a beat behind. */
+  :is(.track-row, .group, .group\/shelf, .card):hover :is(button, a) {
+    transition-duration: var(--hover-in);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    animation-duration: 1ms !important;
+    animation-delay: 0ms !important;
+    transition-duration: 1ms !important;
+  }
+}
+
 /* In the components layer, so a utility on the same element always wins over these. */
 @layer components {
   /* Floating chrome only; glass spent on everything reads as a demo of the effect. */
@@ -147,9 +248,16 @@ body {
     @apply px-3 pb-3 text-heading font-semibold text-ink;
   }
 
-  /* No transitions on hover or press anywhere: feedback that eases in reads as lag behind the pointer. */
+  /* Press is a small spring in scale; the hover fades come from the base layer above. */
   .btn {
     @apply inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-body font-medium select-none active:brightness-90 disabled:opacity-40;
+  }
+  :is(.btn, .btn-icon, .nav-arrow, .round-control, .card-action, .shelf-arrow):active:not(:disabled) {
+    scale: 0.94;
+    transition-duration: 60ms;
+  }
+  :is(.btn, .btn-icon, .nav-arrow, .round-control, .card-action, .shelf-arrow) {
+    transition-timing-function: var(--ease-spring);
   }
   .btn-primary {
     @apply bg-accent text-white hover:bg-accent-2;
@@ -183,19 +291,38 @@ body {
     @apply flex w-full items-center gap-3 rounded-xl px-2 py-1.5 text-left text-body text-ink hover:bg-surface-2 disabled:opacity-40;
   }
 
+  /* The current item's fill is `NavHighlight`, which slides between items; isolated so it sits under the text. */
   .nav-item {
     @apply relative flex w-full items-center gap-2.5 rounded-xl px-2 py-1.5 text-left text-body text-ink-dim hover:text-ink;
+    isolation: isolate;
   }
   .nav-item:hover {
     background: var(--color-surface);
   }
   .nav-item[aria-current] {
-    background: var(--color-surface-2);
     color: var(--color-ink);
+  }
+  .nav-item[aria-current]:hover {
+    background: transparent;
   }
 
   .card {
     @apply hover:bg-surface;
+  }
+  .card img {
+    transition: scale 0.5s var(--ease-out);
+  }
+  .card:hover img {
+    scale: 1.04;
+  }
+  /* Overlaid controls grow into place as well as fading. */
+  .card-action {
+    scale: 0.85;
+  }
+  .group:hover .card-action,
+  .card-action:focus-visible,
+  .card-action.is-playing {
+    scale: 1;
   }
 
   /* A shelf's paging arrow, on the row's edge: there only while the shelf is pointed at, as Apple's is. */
@@ -231,12 +358,37 @@ body {
     color: inherit;
     text-align: left;
     cursor: pointer;
+    text-decoration: underline transparent;
+    text-underline-offset: 2px;
+    transition-property: color, text-decoration-color;
   }
   .link:hover {
     color: var(--color-ink);
-    text-decoration: underline;
-    text-underline-offset: 2px;
+    text-decoration-color: currentColor;
   }
+
+  /* A page's sections, a list's rows, a shelf's cards: each rises in a beat after the one before. The name
+     is on every child and only the delay varies, so a row renumbered by a removal never replays it. */
+  :is(.stagger, .route-view > *) > * {
+    animation: rise 0.42s var(--ease-out) backwards;
+    animation-delay: 0.36s;
+  }
+  :is(.stagger, .route-view > *) > :nth-child(1) { animation-delay: 0ms; }
+  :is(.stagger, .route-view > *) > :nth-child(2) { animation-delay: 25ms; }
+  :is(.stagger, .route-view > *) > :nth-child(3) { animation-delay: 50ms; }
+  :is(.stagger, .route-view > *) > :nth-child(4) { animation-delay: 75ms; }
+  :is(.stagger, .route-view > *) > :nth-child(5) { animation-delay: 100ms; }
+  :is(.stagger, .route-view > *) > :nth-child(6) { animation-delay: 125ms; }
+  :is(.stagger, .route-view > *) > :nth-child(7) { animation-delay: 150ms; }
+  :is(.stagger, .route-view > *) > :nth-child(8) { animation-delay: 175ms; }
+  :is(.stagger, .route-view > *) > :nth-child(9) { animation-delay: 200ms; }
+  :is(.stagger, .route-view > *) > :nth-child(10) { animation-delay: 225ms; }
+  :is(.stagger, .route-view > *) > :nth-child(11) { animation-delay: 250ms; }
+  :is(.stagger, .route-view > *) > :nth-child(12) { animation-delay: 275ms; }
+  :is(.stagger, .route-view > *) > :nth-child(13) { animation-delay: 300ms; }
+  :is(.stagger, .route-view > *) > :nth-child(14) { animation-delay: 325ms; }
+  /* Past a tall window's worth, rows are off screen: a 190-track list shouldn't start 190 animations. */
+  :is(.stagger, .route-view > *) > :nth-child(n + 31) { animation: none; }
 
   /* Track rows. Uniform and often hundreds, so the engine may skip the ones out of view. */
   .row {
@@ -264,6 +416,12 @@ body {
   .track-heart,
   .track-more {
     opacity: 0;
+  }
+  .track-num {
+    transition: opacity var(--hover-out) var(--ease-out);
+  }
+  .track-row:hover .track-num {
+    transition-duration: var(--hover-in);
   }
   .track-row:hover .track-num,
   .track-row:focus-within .track-num {
@@ -305,7 +463,10 @@ body {
     pointer-events: none;
   }
   .menu[data-state="open"] {
-    animation: pop-in 0.12s ease-out;
+    animation: pop-in 0.16s var(--ease-out);
+  }
+  .menu[data-state="closed"] {
+    animation: pop-out 0.12s ease-in forwards;
   }
   .menu-scroll {
     max-height: min(60vh, 26rem);
@@ -331,9 +492,14 @@ body {
   .menu-heading + .menu-item {
     border-top: 1px solid rgba(255, 255, 255, 0.08);
   }
+  /* Moving through a menu is instant; only the item left behind fades. */
+  .menu-item {
+    transition: background-color 0.12s var(--ease-out);
+  }
   .menu-item[data-highlighted],
   .menu-item[data-state="open"] {
     background: rgba(255, 255, 255, 0.12);
+    transition-duration: 0ms;
   }
   .menu-item[data-disabled] {
     color: rgba(255, 255, 255, 0.3);
@@ -383,7 +549,8 @@ body {
     box-shadow:
       0 8px 40px rgba(0, 0, 0, 0.55),
       inset 0 0 0 1px rgba(255, 255, 255, 0.18);
-    animation: pop-in 0.12s ease-out;
+    animation: pop-in 0.16s var(--ease-out);
+    transform-origin: top center;
   }
   .search-option {
     @apply flex items-center gap-3 rounded-lg px-3 py-1.5 text-body text-ink select-none;
@@ -391,6 +558,7 @@ body {
   }
   .search-option[data-active] {
     background: rgba(255, 255, 255, 0.12);
+    transition-duration: 0ms;
   }
   .search-forget {
     opacity: 0;
@@ -402,7 +570,13 @@ body {
   .tip {
     @apply rounded-md border-[0.5px] border-hairline bg-raised px-2 py-1 text-meta text-ink shadow-lg shadow-black/40 select-none;
     z-index: 70;
-    animation: fade-in 0.12s ease-out;
+    animation: tip-in 0.16s var(--ease-out);
+  }
+  .tip[data-side="bottom"] {
+    --tip-from: -3px;
+  }
+  .tip[data-state="closed"] {
+    animation: fade-out 0.1s ease-in forwards;
   }
 
   .toast {
@@ -421,10 +595,16 @@ body {
   }
 
   .modal-overlay[data-state="open"] {
-    animation: fade-in 0.15s ease-out;
+    animation: fade-in 0.2s ease-out;
+  }
+  .modal-overlay[data-state="closed"] {
+    animation: fade-out 0.16s ease-in forwards;
   }
   .modal-content[data-state="open"] {
-    animation: fade-in 0.2s ease-out;
+    animation: dialog-in 0.28s var(--ease-spring);
+  }
+  .modal-content[data-state="closed"] {
+    animation: pop-out 0.14s ease-in forwards;
   }
 
   /* The island: `.player-rail` spans the window and holds the pill's centre; its padding, not the pill, moves. */
@@ -438,7 +618,7 @@ body {
     justify-content: center;
     padding: 0 1.25rem var(--player-island-gap);
     pointer-events: none;
-    transition: padding 0.3s cubic-bezier(0.215, 0.61, 0.355, 1);
+    transition: padding 0.3s var(--ease-panel);
   }
   .player-rail > * {
     pointer-events: auto;
@@ -458,6 +638,7 @@ body {
     backdrop-filter: var(--glass-blur);
     -webkit-backdrop-filter: var(--glass-blur);
     box-shadow: 0 10px 40px rgba(0, 0, 0, 0.2);
+    animation: island-in 0.5s var(--ease-spring) backwards;
   }
   /* The rim as four corner-anchored inset shadows: a 0.5px border rounds unevenly round a 1000px radius. */
   .player-island::after {
@@ -476,6 +657,19 @@ body {
   /* The middle column: the seek line and the clock hang off it rather than taking rows of their own. */
   .player-island-lcd {
     position: relative;
+  }
+
+  .icon-swap {
+    display: inline-flex;
+    animation: icon-swap 0.32s var(--ease-spring);
+  }
+  .heart-pop {
+    display: inline-flex;
+    animation: heart-pop 0.42s var(--ease-out);
+  }
+  /* The player bar's title and cover, as the track changes under them. */
+  .track-swap {
+    animation: rise 0.36s var(--ease-out);
   }
 
   .eq-bar {
@@ -531,6 +725,79 @@ body {
     filter: blur(0);
   }
 
+  /* Settings: Apple's grouped rows, hairlines between them. */
+  .settings-group {
+    margin: 0 0.75rem;
+    border-radius: 1rem;
+    background: var(--color-surface);
+    border: 0.5px solid var(--color-hairline);
+  }
+  .settings-row {
+    display: flex;
+    align-items: center;
+    gap: 1.5rem;
+    padding: 0.75rem 1rem;
+  }
+  .settings-row + .settings-row {
+    border-top: 0.5px solid var(--color-hairline);
+  }
+  fieldset:disabled .settings-group {
+    opacity: 0.5;
+  }
+
+  /* A switch's knob springs across; the track fills behind it. */
+  .switch {
+    position: relative;
+    flex-shrink: 0;
+    width: 2.25rem;
+    height: 1.375rem;
+    border-radius: 9999px;
+    background: var(--color-surface-2);
+    box-shadow: inset 0 0 0 0.5px var(--color-hairline);
+    transition: background-color 0.2s var(--ease-out);
+  }
+  .switch[aria-checked="true"] {
+    background: var(--color-accent);
+  }
+  .switch::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: calc(1.375rem - 4px);
+    height: calc(1.375rem - 4px);
+    border-radius: 9999px;
+    background: #fff;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.4);
+    transition: translate 0.28s var(--ease-spring);
+  }
+  .switch[aria-checked="true"]::after {
+    translate: 0.875rem 0;
+  }
+  .switch:active::after {
+    width: calc(1.375rem + 2px);
+  }
+  .switch[aria-checked="true"]:active::after {
+    translate: 0.5rem 0;
+  }
+
+  /* The stream's format under the seek bar, as Apple shows "Lossless". */
+  .quality-badge {
+    padding: 0 0.375rem;
+    border-radius: 0.25rem;
+    font-family: var(--font-sans);
+    letter-spacing: 0.02em;
+    box-shadow: inset 0 0 0 0.5px var(--color-ink-ghost);
+    animation: fade-in 0.3s var(--ease-out);
+  }
+
+  /* "Saved", in and then gone. */
+  .saved-flash {
+    animation:
+      fade-in 0.15s var(--ease-out),
+      fade-out 0.4s ease-in 1.6s forwards;
+  }
+
   .no-scrollbar {
     scrollbar-width: none;
   }
@@ -564,6 +831,10 @@ body {
     border-radius: 9999px;
     background: var(--color-surface-2);
   }
+  .slider-track,
+  .slider-range {
+    transition: height 0.18s var(--ease-out);
+  }
   .slider-range {
     position: absolute;
     height: 100%;
@@ -588,6 +859,10 @@ body {
     height: 6px;
   }
   /* Hovering the seek line swaps the track's name for the clock; CSS, since this redraws four times a second. */
+  .player-bar-info,
+  .player-bar-clock {
+    transition: opacity 0.18s var(--ease-out);
+  }
   .player-bar-clock {
     opacity: 0;
   }
@@ -607,10 +882,15 @@ body {
     border-radius: 9999px;
     background: #fff;
     opacity: 0;
+    scale: 0.5;
+    transition:
+      opacity 0.15s var(--ease-out),
+      scale 0.2s var(--ease-spring);
   }
   .slider-root:hover .slider-thumb,
   .slider-thumb:focus-visible {
     opacity: 1;
+    scale: 1;
   }
   .slider-thumb:focus-visible {
     outline: none;

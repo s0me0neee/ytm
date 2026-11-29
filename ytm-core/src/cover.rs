@@ -59,13 +59,16 @@ pub fn at_size(url: &str, px: u32) -> String {
     if !params.contains("-h") && !params.starts_with('w') {
         return url.to_string();
     }
+    let digits = |s: &str| s.chars().all(|c| c.is_ascii_digit());
     let rewritten: Vec<String> = params
         .split('-')
-        .map(|part| match part.chars().next() {
-            Some('w') if part[1..].chars().all(|c| c.is_ascii_digit()) => format!("w{px}"),
-            Some('h') if part[1..].chars().all(|c| c.is_ascii_digit()) => format!("h{px}"),
-            _ => part.to_string(),
-        })
+        .map(
+            |part| match (part.strip_prefix('w'), part.strip_prefix('h')) {
+                (Some(n), _) if digits(n) => format!("w{px}"),
+                (_, Some(n)) if digits(n) => format!("h{px}"),
+                _ => part.to_string(),
+            },
+        )
         .collect();
     format!("{base}={}", rewritten.join("-"))
 }
@@ -206,8 +209,8 @@ impl Cover {
         // One ratio for both axes, so the cover is never stretched.
         let ratio = f64::from(max_w) / f64::from(self.width);
         let ratio = ratio.min(f64::from(max_h) / f64::from(self.height));
-        let width = ((f64::from(self.width) * ratio).round() as u32).max(1);
-        let height = ((f64::from(self.height) * ratio).round() as u32).max(1);
+        let width = round_px(f64::from(self.width) * ratio);
+        let height = round_px(f64::from(self.height) * ratio);
         self.resampled(width, height)
     }
 
@@ -238,8 +241,8 @@ impl Cover {
             f64::from(self.height) / f64::from(box_h),
         )
         .min(1.0);
-        let width = ((f64::from(box_w) * scale).round() as u32).max(1);
-        let height = ((f64::from(box_h) * scale).round() as u32).max(1);
+        let width = round_px(f64::from(box_w) * scale);
+        let height = round_px(f64::from(box_h) * scale);
         self.resampled(width, height)
     }
 
@@ -266,22 +269,28 @@ impl Cover {
                 for sy in y0..y1.max(y0 + 1) {
                     for sx in x0..x1.max(x0 + 1) {
                         let i = (sy * self.width as usize + sx) * 3;
-                        if i + 2 < self.rgb.len() {
-                            r += u32::from(self.rgb[i]);
-                            g += u32::from(self.rgb[i + 1]);
-                            b += u32::from(self.rgb[i + 2]);
+                        if let Some(&[pr, pg, pb]) = self.rgb.get(i..i + 3) {
+                            r += u32::from(pr);
+                            g += u32::from(pg);
+                            b += u32::from(pb);
                             n += 1;
                         }
                     }
                 }
                 let n = n.max(1);
-                rgb.push((r / n) as u8);
-                rgb.push((g / n) as u8);
-                rgb.push((b / n) as u8);
+                for sum in [r, g, b] {
+                    rgb.push(u8::try_from(sum / n).unwrap_or(u8::MAX));
+                }
             }
         }
         Cover { width, height, rgb }
     }
+}
+
+// `as` saturates, and every caller's value is already bounded by a `u32` side.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn round_px(v: f64) -> u32 {
+    (v.round() as u32).max(1)
 }
 
 /// A finished cover fetch, keyed by the video it belongs to.
@@ -447,7 +456,11 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<std::time::Durati
 pub async fn fetch_raw(url: &str) -> Result<Vec<u8>, FetchError> {
     let other = |e: String| FetchError::Other(e);
     let client = client().ok_or_else(|| other("no HTTP client".into()))?;
-    let mut response = client.get(url).send().await.map_err(|e| other(e.to_string()))?;
+    let mut response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| other(e.to_string()))?;
     if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
         return Err(FetchError::RateLimited(retry_after(response.headers())));
     }
@@ -485,7 +498,10 @@ mod tests {
             h.insert(RETRY_AFTER, HeaderValue::from_static(v));
             h
         };
-        assert_eq!(retry_after(&with("7")), Some(std::time::Duration::from_secs(7)));
+        assert_eq!(
+            retry_after(&with("7")),
+            Some(std::time::Duration::from_secs(7))
+        );
         assert_eq!(retry_after(&with("Wed, 21 Oct 2026 07:28:00 GMT")), None);
         assert_eq!(retry_after(&HeaderMap::new()), None);
     }
@@ -551,7 +567,10 @@ mod tests {
         );
         // Already the biggest — nothing above it to try, so it must not
         // re-request itself.
-        assert_eq!(hd_ladder("https://i.ytimg.com/vi/abc/maxresdefault.jpg"), none);
+        assert_eq!(
+            hd_ladder("https://i.ytimg.com/vi/abc/maxresdefault.jpg"),
+            none
+        );
         // A name we don't know is not one to replace.
         assert_eq!(hd_ladder("https://i.ytimg.com/vi/abc/oardefault.jpg"), none);
         assert_eq!(hd_ladder("https://example.com/hqdefault.jpg"), none);
@@ -571,8 +590,8 @@ mod tests {
         let mut rgb = Vec::new();
         for y in 0..h {
             for x in 0..w {
-                rgb.push((x % 256) as u8);
-                rgb.push((y % 256) as u8);
+                rgb.push(u8::try_from(x % 256).unwrap_or(0));
+                rgb.push(u8::try_from(y % 256).unwrap_or(0));
                 rgb.push(0);
             }
         }

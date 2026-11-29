@@ -8,6 +8,7 @@ use ytm_core::{LyricsKind, LyricsQuery, LyricsService, TrackLyrics};
 use crate::state::AppState;
 
 #[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub struct LyricLineView {
     pub at: f64,
     pub text: String,
@@ -15,6 +16,7 @@ pub struct LyricLineView {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub struct LyricsView {
     pub synced: bool,
     pub lines: Vec<LyricLineView>,
@@ -30,6 +32,7 @@ pub struct LyricsView {
 /// One row of the `c` picker.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub struct LyricsChoiceView {
     pub id: u64,
     pub track_name: String,
@@ -64,7 +67,10 @@ fn view_of(record: TrackLyrics, overridden: bool) -> LyricsView {
             true,
             lines
                 .into_iter()
-                .map(|l| LyricLineView { at: l.at, text: l.text })
+                .map(|l| LyricLineView {
+                    at: l.at,
+                    text: l.text,
+                })
                 .collect(),
         ),
         LyricsKind::Plain(lines) => (
@@ -76,10 +82,19 @@ fn view_of(record: TrackLyrics, overridden: bool) -> LyricsView {
         ),
         LyricsKind::Instrumental => (false, Vec::new()),
     };
-    LyricsView { synced, lines, record_id, overridden }
+    LyricsView {
+        synced,
+        lines,
+        record_id,
+        overridden,
+    }
 }
 
-fn query_for(state: &AppState, playlist: usize, song: usize) -> Result<(LyricsQuery, String), String> {
+fn query_for(
+    state: &AppState,
+    playlist: usize,
+    song: usize,
+) -> Result<(LyricsQuery, String), String> {
     let track = state
         .library
         .lock()
@@ -96,7 +111,11 @@ fn query_for(state: &AppState, playlist: usize, song: usize) -> Result<(LyricsQu
 /// the same precedence `best_for`'s `override_id` implements for the TUI.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)] // tauri::command requires State by value
-pub async fn get_lyrics(state: State<'_, AppState>, playlist: usize, song: usize) -> Result<Option<LyricsView>, String> {
+pub async fn get_lyrics(
+    state: State<'_, AppState>,
+    playlist: usize,
+    song: usize,
+) -> Result<Option<LyricsView>, String> {
     crate::state::off_main(&state, move |state| {
         let (query, video_id) = query_for(state, playlist, song)?;
         let override_id = state
@@ -104,12 +123,28 @@ pub async fn get_lyrics(state: State<'_, AppState>, playlist: usize, song: usize
             .lock()
             .map_err(|e| e.to_string())?
             .get(&video_id);
+        // Offline, a downloaded song's lyrics are its `.lrc` in the downloads' `lyrics/`.
+        if state.downloads.is_offline() {
+            let stored = state
+                .downloads
+                .index
+                .lock()
+                .map_err(|e| e.to_string())?
+                .lyrics(&video_id);
+            return Ok(stored.map(|record| {
+                let overridden = override_id == Some(record.id);
+                view_of(record, overridden)
+            }));
+        }
 
         let service = LyricsService::new();
         let rt_handle = tauri::async_runtime::handle().inner().clone();
         let found = rt_handle
             .block_on(service.best_for(&query, override_id))
             .map_err(|e| e.to_string())?;
+        if let Some(record) = &found {
+            keep_if_downloaded(state, &video_id, record);
+        }
 
         Ok(found.map(|record| {
             let overridden = override_id == Some(record.id);
@@ -117,6 +152,14 @@ pub async fn get_lyrics(state: State<'_, AppState>, playlist: usize, song: usize
         }))
     })
     .await
+}
+
+/// A downloaded song's lyrics as just shown online are what it shows offline,
+/// so a `c` choice made today is still the one on screen on a plane tomorrow.
+fn keep_if_downloaded(state: &AppState, video_id: &str, record: &TrackLyrics) {
+    if let Ok(index) = state.downloads.index.lock() {
+        index.write_lyrics(video_id, record);
+    }
 }
 
 /// The `c` picker's rows: every record lrclib offers for this track, with the
@@ -176,6 +219,9 @@ pub async fn choose_lyrics(
                 eprintln!("[gui] could not save the lyric choice: {e}");
             }
         }
+        if let Some(record) = &found {
+            keep_if_downloaded(state, &video_id, record);
+        }
 
         Ok(found.map(|record| view_of(record, true)))
     })
@@ -185,7 +231,11 @@ pub async fn choose_lyrics(
 /// Drops a manual choice, putting the track back on automatic matching.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)] // tauri::command requires State by value
-pub fn clear_lyrics_override(state: State<'_, AppState>, playlist: usize, song: usize) -> Result<(), String> {
+pub fn clear_lyrics_override(
+    state: State<'_, AppState>,
+    playlist: usize,
+    song: usize,
+) -> Result<(), String> {
     let (_, video_id) = query_for(&state, playlist, song)?;
     let _save = crate::state::SAVE_LOCK.lock().map_err(|e| e.to_string())?;
     let snapshot = {

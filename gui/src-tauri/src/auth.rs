@@ -23,7 +23,11 @@ pub fn list_browsers() -> Vec<String> {
 /// for an already-signed-in session.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)] // tauri::command requires State by value
-pub async fn sign_in(app: AppHandle, state: State<'_, AppState>, browser: String) -> Result<(), String> {
+pub async fn sign_in(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    browser: String,
+) -> Result<(), String> {
     let parsed = Browser::parse(&browser).ok_or_else(|| format!("unknown browser: {browser}"))?;
     state
         .session

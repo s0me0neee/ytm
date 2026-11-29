@@ -22,7 +22,7 @@ export const CardShelf = memo(function CardShelf({ title, cards }: { title: stri
   const { navigate, menus } = useActions();
   const menu = useMenu();
   return (
-    <Shelf title={title} className="mb-6" rowClassName="flex gap-2 px-1 pb-2">
+    <Shelf title={title} className="mb-6" rowClassName="stagger flex gap-2 px-1 pb-2">
       {cards.map((c) => {
         const round = c.kind === "Artist";
         return (

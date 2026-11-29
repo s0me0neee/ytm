@@ -31,11 +31,11 @@
 //! ```
 
 /* A dev tool rather than shipped code: not built into either binary, run by
-   hand against a live session. `clippy.toml` grants the same latitude to
-   tests, which cargo has no equivalent of for examples -- so it is spelled
-   out here instead. `large_futures` is the exception to that description:
-   it ICEs the toolchain rather than reporting anything, on this crate's
-   async fns. See the note in `ytm-core/src/lib.rs`. */
+hand against a live session. `clippy.toml` grants the same latitude to
+tests, which cargo has no equivalent of for examples -- so it is spelled
+out here instead. `large_futures` is the exception to that description:
+it ICEs the toolchain rather than reporting anything, on this crate's
+async fns. See the note in `ytm-core/src/lib.rs`. */
 #![allow(clippy::large_futures)]
 #![allow(clippy::arithmetic_side_effects)]
 #![allow(clippy::as_conversions)]
@@ -70,11 +70,7 @@ impl Tally {
         }
         let pct = |k: usize| (k as f64) * 100.0 / (self.n as f64);
         println!("\n{label}  ({} tracks)", self.n);
-        println!(
-            "   full quality      {:>5}  {:5.1}%",
-            self.ok,
-            pct(self.ok)
-        );
+        println!("   full quality      {:>5}  {:5.1}%", self.ok, pct(self.ok));
         println!(
             "   under {NEEDED_PX}px       {:>5}  {:5.1}%",
             self.short,
