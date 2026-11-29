@@ -111,7 +111,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let (downloader, download_rx) = downloads::downloader(&rt_handle, &config);
     let state = initial_state(session.clone(), player, config, downloader);
     if let Some(window) = app.get_webview_window("main") {
-        traffic_lights::place(window.ns_window().ok());
+        traffic_lights::place(&window.as_ref().window());
     }
     app.manage(state.clone());
     downloads::spawn_listener(app.handle().clone(), state.clone(), download_rx);
@@ -151,7 +151,7 @@ pub fn run() -> tauri::Result<()> {
         .setup(setup)
         .on_page_load(|webview, payload| {
             if payload.event() == tauri::webview::PageLoadEvent::Finished {
-                traffic_lights::place(webview.window().ns_window().ok());
+                traffic_lights::place(&webview.window());
             }
         })
         .on_window_event(|window, event| {
@@ -162,7 +162,7 @@ pub fn run() -> tauri::Result<()> {
                     | tauri::WindowEvent::ThemeChanged(_)
                     | tauri::WindowEvent::ScaleFactorChanged { .. }
             ) {
-                traffic_lights::place(window.ns_window().ok());
+                traffic_lights::place(window);
             }
         })
         .invoke_handler(tauri::generate_handler![

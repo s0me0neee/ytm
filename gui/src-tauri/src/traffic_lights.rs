@@ -1,14 +1,14 @@
 //! The macOS window buttons, centred on the app's header. Tauri's `trafficLightPosition`
 //! is undone by later layout passes (wry #1747), so this re-places them after each one.
 
-use std::ffi::c_void;
-
 /// Half the 54px header in `App.tsx`, which is what the buttons centre on.
+#[cfg(target_os = "macos")]
 const HEADER_MIDLINE: f64 = 27.0;
+#[cfg(target_os = "macos")]
 const LEFT_INSET: f64 = 20.0;
 
 #[cfg(target_os = "macos")]
-pub fn place(ns_window: Option<*mut c_void>) {
+pub fn place<R: tauri::Runtime>(window: &tauri::Window<R>) {
     use objc2_app_kit::{NSWindow, NSWindowButton};
     use objc2_foundation::{MainThreadMarker, NSPoint};
 
@@ -16,7 +16,7 @@ pub fn place(ns_window: Option<*mut c_void>) {
     if MainThreadMarker::new().is_none() {
         return;
     }
-    let Some(ptr) = ns_window else { return };
+    let Ok(ptr) = window.ns_window() else { return };
     // SAFETY: tauri's live NSWindow for this window, used on the main thread within this call.
     let Some(ns_window) = (unsafe { ptr.cast::<NSWindow>().as_ref() }) else {
         return;
@@ -58,5 +58,6 @@ pub fn place(ns_window: Option<*mut c_void>) {
     }
 }
 
+// `ns_window` exists only on macOS, so callers hand over the window and never name it.
 #[cfg(not(target_os = "macos"))]
-pub fn place(_ns_window: Option<*mut c_void>) {}
+pub const fn place<R: tauri::Runtime>(_window: &tauri::Window<R>) {}

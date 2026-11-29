@@ -6,7 +6,8 @@ edition = "2024"
 [dependencies]
 lrclib = { path = "../lrclib" }
 ytmusicapi = "0.5.0"
-libmpv2 = "6.0.0"
+# Exact: 6.0.1 assumes `c_char` is i8 and fails to compile on aarch64 Linux, where it is u8.
+libmpv2 = "=6.0.0"
 # Lyric translation calls translate_a/single directly through this, because the
 # reply has to be read segment by segment — see `translate.rs`. 0.12 to match
 # the version `lrclib` and `ytmusicapi` already pull in; a second stack would
