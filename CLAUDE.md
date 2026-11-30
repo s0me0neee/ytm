@@ -138,6 +138,11 @@ change the config and run `dist generate`. A pushed tag matching `**[0-9]+.[0-9]
 the trigger, the version in it has to match the packages' own, and both `yt-music-tui` (the
 `ytm` binary) and `ytm-gui` are announced together under it.
 
+`.github/workflows/check.yml` is not dist's: it runs `cargo check` on Linux (x86_64 and
+aarch64), Windows and macOS on every pull request and push to `master`. The first v1.3.0 run
+failed on two things only a release would otherwise have compiled — a macOS-only
+`ns_window()` call in `ytm-gui`, and a `libmpv2` patch release broken on aarch64 Linux.
+
 Two things the release build needs that no package manager provides, so they live in
 `.github/build-setup.yml` — a bare list of steps `dist` splices into the build job. It sits
 beside the workflows rather than in them because GitHub parses anything under
